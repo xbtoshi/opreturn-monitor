@@ -1028,8 +1028,14 @@ function confirmStatement(db: D1Database, txid: string, blockTime: number | null
  * every message every 3 minutes.
  */
 export async function repairConfirmedFlags(db: D1Database): Promise<number> {
+  // INDEXED BY is required. Without it SQLite picks idx_messages_block_time and
+  // reads every confirmed row. The partial index holds only the stuck ones (usually none).
   const res = await db
-    .prepare('UPDATE messages SET is_mempool = 0, ts = block_time WHERE is_mempool = 1 AND block_time IS NOT NULL')
+    .prepare(
+      `UPDATE messages INDEXED BY idx_messages_stale_mempool
+          SET is_mempool = 0, ts = block_time
+        WHERE is_mempool = 1 AND block_time IS NOT NULL`
+    )
     .run();
   return res.meta.changes;
 }

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { clearAggregateMemo, listProtocols, listTicks, refreshStatsRollupIfStale } from '../src/db';
+import { clearAggregateMemo, listProtocols, listTicks, refreshStatsRollupIfStale, repairConfirmedFlags } from '../src/db';
 
 /** Records every SQL string. agg_cache reads hit `cache`; other reads return `rows`. */
 function captureDb(rows: Array<Record<string, unknown>>) {
@@ -49,6 +49,13 @@ describe('stats rollup', () => {
     cache.set('stats_rollup', { value: '1', at: Date.now() });
     await expect(refreshStatsRollupIfStale(db)).resolves.toBe(false);
     expect(sqls.some((s) => s.includes('COUNT(DISTINCT'))).toBe(false);
+  });
+
+  it('repairs stuck mempool rows through the partial index', async () => {
+    const { db, sqls } = captureDb([]);
+    await repairConfirmedFlags(db);
+    expect(sqls.some((s) => s.includes('INDEXED BY idx_messages_stale_mempool'))).toBe(true);
+    expect(sqls.some((s) => s.includes('idx_messages_block_time'))).toBe(false);
   });
 
   it('rebuilds the rollup from ops once the stamp is old', async () => {
