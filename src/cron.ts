@@ -155,6 +155,13 @@ export async function runCron(env: Env): Promise<RunSummary> {
   // Announce new message pages to the IndexNow hub; failures are recorded and retried next run.
   const indexnow = await pushIndexNow(env, env.DB).catch((e) => ({ attempted: 0, queued: 0, error: String(e).slice(0, 120) }));
   lap('indexnow');
+  // All-time protocol/tick pages read the rollup. Rebuilding scans ops, so it
+  // runs here (off the request path) and only once the previous build is 6h old.
+  const rolled = await db.refreshStatsRollupIfStale(env.DB).catch((e) => {
+    console.error('stats rollup:', String(e).slice(0, 200));
+    return false;
+  });
+  if (rolled) lap('rollup');
 
   return {
     scanned_txs: scannedTxs,

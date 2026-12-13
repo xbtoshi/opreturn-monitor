@@ -199,9 +199,28 @@ export async function getCollection(db: D1Database, id: number): Promise<Collect
 // Protocol / tick statistics
 // ---------------------------------------------------------------------------
 
-/** Distinct txs per protocol; `days` = 0 means all time (the default for the explorer index). */
+/** How long a windowed (days > 0) COUNT(DISTINCT) over ops may be reused. All-time reads the rollup. */
+const STATS_WINDOW_TTL_MS = 6 * 60 * 60 * 1000;
+const STATS_ROLLUP_KEY = 'stats_rollup';
+
+/**
+ * Distinct txs per protocol. `days` = 0 (the explorer default) reads
+ * protocol_stats. A window still scans ops, so it is cached for hours.
+ */
 export function listProtocols(db: D1Database, days = 0): Promise<ProtocolStat[]> {
-  return memoAggregate(db, `protocols:${days}`, 600_000, () => loadProtocols(db, days));
+  if (days <= 0) return memoAggregate(db, 'protocols:0', 60_000, () => loadProtocolRollup(db));
+  return memoAggregate(db, `protocols:${days}`, STATS_WINDOW_TTL_MS, () => loadProtocols(db, days));
+}
+
+async function loadProtocolRollup(db: D1Database): Promise<ProtocolStat[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT protocol, tx_count AS count, last_ts
+         FROM protocol_stats
+        ORDER BY tx_count DESC, protocol ASC`
+    )
+    .all<Record<string, unknown>>();
+  return results.map((r) => ({ protocol: str(r, 'protocol'), count: num(r, 'count'), last_ts: nullableNum(r, 'last_ts') }));
 }
 
 async function loadProtocols(db: D1Database, days: number): Promise<ProtocolStat[]> {
@@ -220,7 +239,67 @@ async function loadProtocols(db: D1Database, days: number): Promise<ProtocolStat
 }
 
 export function listTicks(db: D1Database, protocol?: string, days = 0, limit = 100): Promise<TickStat[]> {
-  return memoAggregate(db, `ticks:${protocol ?? ''}:${days}:${limit}`, 600_000, () => loadTicks(db, protocol, days, limit));
+  if (days <= 0) return memoAggregate(db, `ticks:${protocol ?? ''}:0:${limit}`, 60_000, () => loadTickRollup(db, protocol, limit));
+  return memoAggregate(db, `ticks:${protocol ?? ''}:${days}:${limit}`, STATS_WINDOW_TTL_MS, () => loadTicks(db, protocol, days, limit));
+}
+
+async function loadTickRollup(db: D1Database, protocol: string | undefined, limit: number): Promise<TickStat[]> {
+  const params: unknown[] = [];
+  let where = '';
+  if (protocol) {
+    where = 'WHERE protocol = ?';
+    params.push(protocol);
+  }
+  params.push(limit);
+  const { results } = await db
+    .prepare(
+      `SELECT protocol, tick, tx_count AS count, last_ts
+         FROM tick_stats
+         ${where}
+        ORDER BY tx_count DESC, tick ASC
+        LIMIT ?`
+    )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  return results.map((r) => ({ protocol: str(r, 'protocol'), tick: str(r, 'tick'), count: num(r, 'count'), last_ts: nullableNum(r, 'last_ts') }));
+}
+
+/**
+ * Rebuild all-time protocol and tick counts from ops. One scan of ops, then
+ * pages read the small tables. Cron calls this every {@link STATS_WINDOW_TTL_MS}.
+ * Returns false when the stored rollup is still fresh.
+ */
+export async function refreshStatsRollupIfStale(db: D1Database, now = Date.now()): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT at FROM agg_cache WHERE key = ?')
+    .bind(STATS_ROLLUP_KEY)
+    .first<{ at: number }>()
+    .catch(() => null);
+  if (row && now - Number(row.at) < STATS_WINDOW_TTL_MS) return false;
+  await db.batch([
+    db.prepare('DELETE FROM protocol_stats'),
+    db.prepare('DELETE FROM tick_stats'),
+    db.prepare(
+      `INSERT INTO protocol_stats (protocol, tx_count, last_ts)
+       SELECT protocol, COUNT(DISTINCT txid), COALESCE(MAX(ts), 0)
+         FROM ops GROUP BY protocol`
+    ),
+    db.prepare(
+      `INSERT INTO tick_stats (protocol, tick, tx_count, last_ts)
+       SELECT protocol, tick, COUNT(DISTINCT txid), COALESCE(MAX(ts), 0)
+         FROM ops
+        WHERE tick IS NOT NULL AND tick != ''
+        GROUP BY protocol, tick`
+    ),
+    db.prepare('INSERT OR REPLACE INTO agg_cache (key, value, at) VALUES (?, ?, ?)').bind(STATS_ROLLUP_KEY, '1', now),
+  ]);
+  clearAggregateMemo('protocols:');
+  clearAggregateMemo('ticks:');
+  await db
+    .prepare(`DELETE FROM agg_cache WHERE key LIKE 'protocols:%' OR key LIKE 'ticks:%'`)
+    .run()
+    .catch(() => undefined);
+  return true;
 }
 
 async function loadTicks(db: D1Database, protocol: string | undefined, days: number, limit: number): Promise<TickStat[]> {
@@ -943,7 +1022,11 @@ function confirmStatement(db: D1Database, txid: string, blockTime: number | null
     .bind(blockTime, blockHeight, blockTime, txid);
 }
 
-/** Repair rows stuck as mempool even though a confirmation time was recorded. */
+/**
+ * Repair rows stuck as mempool even though a confirmation time was recorded.
+ * idx_messages_stale_mempool matches this WHERE. Without it the cron scanned
+ * every message every 3 minutes.
+ */
 export async function repairConfirmedFlags(db: D1Database): Promise<number> {
   const res = await db
     .prepare('UPDATE messages SET is_mempool = 0, ts = block_time WHERE is_mempool = 1 AND block_time IS NOT NULL')
@@ -1784,7 +1867,11 @@ export function confirmTxidsStatements(
   return stmts;
 }
 
-/** Among the given content hashes, the (address, hash) groups that hold more than one row. */
+/**
+ * Among the given content hashes, the (address, hash) groups that hold more than one row.
+ * Depends on idx_messages_content_hash. The (address, content_hash) index cannot
+ * serve a content_hash lookup, and this scanned the whole messages table once per block.
+ */
 export async function findMultiGroups(db: D1Database, hashes: string[]): Promise<GroupKey[]> {
   const out: GroupKey[] = [];
   const uniq = [...new Set(hashes)];
