@@ -68,9 +68,33 @@ export async function runCron(env: Env): Promise<RunSummary> {
   let failedFetches = 0;
 
   const all = await db.listAddresses(env.DB);
-  // Ethereum addresses (the Binance hack board) never reach the Bitcoin mempool API.
+  // Ethereum addresses (the Binance hack board's ETH wallets) never reach the Bitcoin mempool API.
   const addresses = all.filter((a) => !isEvmAddress(a.address));
   const evmAddresses = all.filter((a) => isEvmAddress(a.address)).map((a) => a.address);
+
+  // The Ethereum side (board poll, then the movement watch) talks only to
+  // Blockscout, so it runs alongside the Bitcoin poll below instead of after
+  // it: run back to back the two pushed a run past the 3-minute cron interval.
+  const ethSide = (async () => {
+    let t = Date.now();
+    const evm = await pollEvmAddresses(env, evmAddresses).catch((e) => {
+      console.error('evm poll:', String(e).slice(0, 200));
+      return { inserted: 0, failed: evmAddresses.length };
+    });
+    phase.evm = Date.now() - t;
+    t = Date.now();
+    const watched = all.filter((a) => isEvmAddress(a.address)).map((a) => ({ address: a.address, label: a.label }));
+    const watch = await watchEvmOutflows(env, watched).catch((e) => {
+      console.error('watch:', String(e).slice(0, 200));
+      return { alerts: 0, degraded: true };
+    });
+    phase.watch = Date.now() - t;
+    return { evm, watch };
+  })().catch((e) => {
+    // Never reject: a throw here must not fail the run or go unobserved while the Bitcoin poll runs.
+    console.error('eth side:', String(e).slice(0, 200));
+    return { evm: { inserted: 0, failed: evmAddresses.length }, watch: { alerts: 0, degraded: true } };
+  });
 
   // Fetch a few addresses at a time (the network wait dominates), then write
   // each address's rows sequentially so D1 sees a steady stream.
@@ -131,17 +155,9 @@ export async function runCron(env: Env): Promise<RunSummary> {
   }
 
   lap('poll');
-  const evm = await pollEvmAddresses(env, evmAddresses).catch((e) => {
-    console.error('evm poll:', String(e).slice(0, 200));
-    return { inserted: 0, failed: evmAddresses.length };
-  });
-  lap('evm');
-  const watched = all.filter((a) => isEvmAddress(a.address)).map((a) => ({ address: a.address, label: a.label }));
-  const watch = await watchEvmOutflows(env, watched).catch((e) => {
-    console.error('watch:', String(e).slice(0, 200));
-    return { alerts: 0, degraded: true };
-  });
-  lap('watch');
+  // phase_ms is not additive: evm and watch overlap poll; eth_wait is how long the Bitcoin side waited for them.
+  const { evm, watch } = await ethSide;
+  lap('eth_wait');
   const reparsed = await reparseLegacy(env.DB, REPARSE_PER_RUN);
   // The tag sweep is a GROUP BY over all text rows; four times an hour is plenty.
   if (new Date().getMinutes() % 15 < 3) await sweepTags(env.DB);

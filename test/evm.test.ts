@@ -96,12 +96,13 @@ describe('address casing', () => {
     expect(normAddress('bc1qABC')).toBe('bc1qABC');
   });
 
-  it('seeds the Binance board lowercase, with four addresses and a sidebar-friendly name', () => {
+  it('seeds the Binance board: four lowercase Ethereum wallets first, a sidebar-friendly name', () => {
     const cols = JSON.parse(readFileSync(new URL('../collections.json', import.meta.url), 'utf8')) as Array<{ name: string; slug: string; addresses: Array<{ address: string }> }>;
     const col = cols.find((c) => c.slug === 'binance-hack-ethereum-bulletin-board')!;
-    expect(col.addresses.length).toBe(4);
-    for (const a of col.addresses) expect(a.address).toMatch(/^0x[0-9a-f]{40}$/);
-    expect(FV.shortCol({ name: col.name } as never)).toBe('Binance Hack (Ethereum)');
+    const evm = col.addresses.filter((a) => isEvmAddress(a.address));
+    expect(evm.map((a) => a.address)).toEqual(col.addresses.slice(0, 4).map((a) => a.address));
+    for (const a of evm) expect(a.address).toMatch(/^0x[0-9a-f]{40}$/);
+    expect(FV.shortCol({ name: col.name } as never)).toBe('Binance Hack');
     // every other collection stays Bitcoin
     for (const c of cols.filter((x) => x !== col)) for (const a of c.addresses) expect(isEvmAddress(a.address)).toBe(false);
   });
@@ -265,7 +266,9 @@ const evmMsg = { ...row, id: 900, likes: 2, dup_count: 1, is_mempool: 0, created
 const btcMsg = { id: 901, txid: 'a'.repeat(64), address: 'bc1qmonitored000000000000000', content: 'Hello', category: 'Other', protocol: 'text', likes: 0, dup_count: 1, is_mempool: 0, created_at: '', block_height: 969_100, block_time: 1_700_000_000, fee_rate: 3, fee_sats: 600, collection_id: 1 } as unknown as Message;
 const cols = [
   { id: 1, name: 'Coldcard Exploit Bulletin Board', slug: 'coldcard-exploit-bulletin-board', chain: 'btc' as const },
-  { id: 9, name: 'Binance Hack (Ethereum) Bulletin Board', slug: 'binance-hack-ethereum-bulletin-board', chain: 'eth' as const },
+  { id: 9, name: 'Binance Hack Bulletin Board', slug: 'binance-hack-ethereum-bulletin-board', chain: 'mixed' as const },
+  // Synthetic Ethereum-only board: pins the 'eth' room wording now that the real one is mixed.
+  { id: 10, name: 'Ethereum Test Bulletin Board', slug: 'ethereum-test-bulletin-board', chain: 'eth' as const },
 ];
 const view = (o: Partial<FeedView>): FeedView => ({ pathname: '/feed', search: '', sort: 'new', kind: 'text', q: '', feed: [], collections: cols, now: 1_761_800_000_000, ...o }) as FeedView;
 const BITCOIN_ONLY = /\/block\/|mempool\.space|etched into Bitcoin|OP_RETURN output|ETCH A REPLY|sat\/vB/i;
@@ -295,8 +298,8 @@ describe('Ethereum rows render without Bitcoin claims', () => {
     const empty = { messages: [], participants: [], nextBefore: null };
     const full = { messages: [{ ...evmMsg, sender: '0xf3a0f9c2' + '0'.repeat(32) }], participants: [], nextBefore: null };
     for (const v of [
-      view({ pathname: '/c/binance-hack-ethereum-bulletin-board/chat', filter: 9, chat: empty as never }),
-      view({ pathname: '/c/binance-hack-ethereum-bulletin-board/chat', filter: 9, chat: full as never }),
+      view({ pathname: '/c/ethereum-test-bulletin-board/chat', filter: 10, chat: empty as never }),
+      view({ pathname: '/c/ethereum-test-bulletin-board/chat', filter: 10, chat: full as never }),
       view({ pathname: '/a/' + row.address + '/chat', address: row.address, chat: full as never }),
     ]) {
       const h = FV.chatHTML(v);
@@ -304,6 +307,24 @@ describe('Ethereum rows render without Bitcoin claims', () => {
       expect(h).not.toMatch(BITCOIN_ONLY);
     }
     expect(FV.chatHTML(view({ pathname: '/c/coldcard-exploit-bulletin-board/chat', filter: 1, chat: empty as never }))).toContain('ETCH A REPLY');
+  });
+
+  it('the mixed Binance room says bubbles come from either chain and keeps the etch link', () => {
+    const empty = { messages: [], participants: [], nextBefore: null };
+    const both = { messages: [{ ...btcMsg, sender: 'bc1qsender' }, { ...evmMsg, sender: '0xf3a0f9c2' + '0'.repeat(32) }], participants: [], nextBefore: null };
+    for (const chat of [empty, both]) {
+      const h = FV.chatHTML(view({ pathname: '/c/binance-hack-ethereum-bulletin-board/chat', filter: 9, chat: chat as never }));
+      expect(h).toContain('each Bitcoin block and Ethereum transaction');
+      expect(h).toContain('either an OP_RETURN output etched into Bitcoin or the input data of an Ethereum transaction');
+      expect(h).toContain('ETCH A REPLY');
+      expect(h).not.toContain('Every bubble is the input data of an Ethereum transaction');
+      expect(h).not.toContain('Every bubble is an OP_RETURN output');
+    }
+    // single-address rooms still follow the address's own chain
+    const btcRoom = FV.chatHTML(view({ pathname: '/a/bc1qxrxujwxfnvz040jw76d26zhjdg5jura7hs968s/chat', address: 'bc1qxrxujwxfnvz040jw76d26zhjdg5jura7hs968s', chat: empty as never }));
+    expect(btcRoom).toContain('Every bubble is an OP_RETURN output');
+    const ethRoom = FV.chatHTML(view({ pathname: '/a/' + row.address + '/chat', address: row.address, chat: empty as never }));
+    expect(ethRoom).toContain('Every bubble is the input data of an Ethereum transaction');
   });
 
   it('the inlined client copy renders the Ethereum views identically', () => {
@@ -314,12 +335,14 @@ describe('Ethereum rows render without Bitcoin claims', () => {
     expect(clientFV.feedHTML(v)).toBe(FV.feedHTML(v));
     const d = view({ pathname: '/m/' + row.txid, detail: evmMsg as never, related: [] });
     expect(clientFV.detailHTML(d as never)).toBe(FV.detailHTML(d as never));
-    const c = view({ pathname: '/c/binance-hack-ethereum-bulletin-board/chat', filter: 9, chat: { messages: [], participants: [], nextBefore: null } as never });
-    expect(clientFV.chatHTML(c)).toBe(FV.chatHTML(c));
+    for (const filter of [9, 10]) {
+      const c = view({ pathname: '/c/x/chat', filter, chat: { messages: [evmMsg, btcMsg], participants: [], nextBefore: null } as never });
+      expect(clientFV.chatHTML(c)).toBe(FV.chatHTML(c));
+    }
   });
 
   it('Markdown, structured data and the share card are Ethereum-aware', () => {
-    const md = renderMessageMarkdown('https://x.test', evmMsg, 'Binance Hack (Ethereum) Bulletin Board');
+    const md = renderMessageMarkdown('https://x.test', evmMsg, 'Binance Hack Bulletin Board');
     expect(md).toMatch(/^# Ethereum Input-Data Message/);
     expect(md).toContain('https://etherscan.io/tx/' + row.txid);
     expect(md).not.toMatch(/mempool\.space|Bitcoin/);
@@ -331,7 +354,7 @@ describe('Ethereum rows render without Bitcoin claims', () => {
     expect((schema.author as { url: string }).url).toBe('https://etherscan.io/address/' + row.sender);
     const blank = buildMessageSchema('https://x.test', { ...evmMsg, content: null } as Message);
     expect(blank.text).toBe('Ethereum input-data message');
-    const svg = messageCardSvg(evmMsg, 'Binance Hack (Ethereum)');
+    const svg = messageCardSvg(evmMsg, 'Binance Hack');
     expect(svg).toContain('>ETHEREUM<');
     expect(svg).not.toContain('sat/vB');
     expect(messageCardSvg(btcMsg, 'Coldcard')).toContain('3 sat/vB');

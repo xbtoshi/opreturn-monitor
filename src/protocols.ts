@@ -7,6 +7,7 @@
  *
  * Detection is ordered from most to least specific; the first match wins.
  */
+import { decodeOapOpReturn } from './oap';
 
 export interface DecodedOp {
   /** Output index inside the transaction (-1 when re-parsed from stored text). */
@@ -411,6 +412,17 @@ export function decodeScript(script: Uint8Array | string, vout = -1): DecodedOp 
   if (payload.length === 36 && startsWithHex(payload, 'aa21a9ed')) {
     return { ...base, protocol: 'witness-commitment', op: null, tick: null, amount: null, text: null };
   }
+  const oap = decodeOapOpReturn(payload);
+  if (oap) {
+    return {
+      ...base,
+      protocol: 'oap',
+      op: oap.mode,
+      tick: oap.slugHint ?? `ns:${oap.namespaceHex}`,
+      amount: String(oap.itemCount),
+      text: oap.summaryText,
+    };
+  }
   if (startsWith(payload, 'omni')) return { ...base, ...detectOmni(payload) };
   if (startsWith(payload, 'RSKBLOCK:')) {
     return { ...base, protocol: 'rootstock', op: 'merge-mining', tick: null, amount: null, text: 'Rootstock merge-mining tag' };
@@ -565,6 +577,8 @@ export function protocolLabel(protocol: string): string {
       return 'Inline file';
     case 'nft':
       return 'NFT';
+    case 'oap':
+      return 'Open Archive Protocol';
     default:
       return protocol.toUpperCase();
   }

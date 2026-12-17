@@ -1,6 +1,7 @@
 /**
- * The archive's one Ethereum board: text people send as transaction input
- * data to the wallets that drained Binance on 29 October 2026.
+ * The Binance hack board's Ethereum side (its Bitcoin addresses use the normal
+ * OP_RETURN poll): text people send as transaction input data to the wallets
+ * that drained Binance on 29 October 2026.
  *
  * Scope is deliberately narrow (user-approved): a few watched addresses in
  * collections.json, read from a public Blockscout instance (no key). Rows

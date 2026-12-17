@@ -472,6 +472,7 @@ var FV = (function () {
     var col = s.filter ? colById(s, s.filter) : null;
     var title = s.address ? s.address : (col ? col.name : 'Chat rooms');
     var evmRoom = s.address ? isEvmAddress(s.address) : Boolean(col && col.chain === 'eth');
+    var mixedRoom = !s.address && Boolean(col && col.chain === 'mixed');
     var h = '<main class="page narrow"><div class="tt"><span class="kicker">CHAT ROOM · OLDEST TO NEWEST</span><h2 class="title page-title">' + esc(title) + '</h2></div>';
     h += '<div class="chips">'; (s.collections || []).forEach(function (c) { h += '<a class="chip' + (s.filter === c.id ? ' active' : '') + '" href="/c/' + attr(colSlug(c)) + '/chat">' + esc(shortCol(c)) + '</a>'; }); h += '</div>';
     var msgs = chat.messages || [];
@@ -490,7 +491,10 @@ var FV = (function () {
     msgs.forEach(function (m) { var ts = tsOf(m); var day = dateOf(ts); if (day !== lastDay) { h += '<div class="day">' + day + '</div>'; lastDay = day; lastSender = null; } var sender = m.sender || ''; var first = sender !== lastSender || ts - lastTs > 600; h += bubbleHTML(s, m, first, multi); lastSender = sender; lastTs = ts; });
     h += '</div>';
     var share = '<button class="clearall" data-action="share-room" style="padding:0">SHARE ROOM ↗</button>';
-    if (evmRoom) {
+    if (mixedRoom) {
+      h += '<div class="roomfoot"><span>New replies land with each Bitcoin block and Ethereum transaction · ' + share + '</span><a class="etch" href="/guide">ETCH A REPLY →</a></div>';
+      h += '<p class="caption">Every bubble is either an OP_RETURN output etched into Bitcoin or the input data of an Ethereum transaction sent to or from the watched wallets. Names are labels for monitored addresses; everyone else is shown by the address that sent or funded the transaction.</p></main>';
+    } else if (evmRoom) {
       h += '<div class="roomfoot"><span>New replies land as Ethereum transactions confirm · ' + share + '</span></div>';
       h += '<p class="caption">Every bubble is the input data of an Ethereum transaction sent to or from the watched wallets. Names are labels for monitored addresses; everyone else is shown by the address that sent the transaction.</p></main>';
     } else {

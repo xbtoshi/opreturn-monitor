@@ -112,6 +112,16 @@ async function invalidateAggregate(db: D1Database, key: string): Promise<void> {
 // Collections & addresses
 // ---------------------------------------------------------------------------
 
+/**
+ * A collection's chain from its address formats. Every address that is not
+ * 0x-prefixed is Bitcoin in this app, so the SQL counts LIKE '0x%' as EVM and
+ * the rest as Bitcoin. Both kinds (the Binance hack board) = 'mixed'.
+ */
+export function deriveChain(evmCount: number, btcCount: number): 'btc' | 'eth' | 'mixed' {
+  if (evmCount > 0) return btcCount > 0 ? 'mixed' : 'eth';
+  return 'btc';
+}
+
 export function listCollections(db: D1Database): Promise<CollectionWithStats[]> {
   return memoAggregate(db, 'collections', 60_000, () => loadCollections(db));
 }
@@ -122,6 +132,7 @@ async function loadCollections(db: D1Database): Promise<CollectionWithStats[]> {
       `SELECT c.id, c.name, c.description, c.slug, c.created_at,
               (SELECT COUNT(*) FROM addresses a WHERE a.collection_id = c.id) AS address_count,
               (SELECT COUNT(*) FROM addresses a WHERE a.collection_id = c.id AND a.address LIKE '0x%') AS evm_count,
+              (SELECT COUNT(*) FROM addresses a WHERE a.collection_id = c.id AND a.address NOT LIKE '0x%') AS btc_count,
               (SELECT COUNT(*) FROM messages m
                  JOIN addresses a ON a.address = m.monitored_address
                 WHERE a.collection_id = c.id) AS message_count
@@ -138,7 +149,7 @@ async function loadCollections(db: D1Database): Promise<CollectionWithStats[]> {
     created_at: str(r, 'created_at'),
     address_count: num(r, 'address_count'),
     message_count: num(r, 'message_count'),
-    chain: num(r, 'evm_count') > 0 ? ('eth' as const) : ('btc' as const),
+    chain: deriveChain(num(r, 'evm_count'), num(r, 'btc_count')),
   }));
 }
 
@@ -341,7 +352,7 @@ export interface GetMessagesOpts {
   kind?: 'text' | 'all';
   /** Only rows mined in this block. */
   blockHeight?: number;
-  /** 'btc' leaves out the Ethereum board's rows (the landing page speaks only about Bitcoin). */
+  /** 'btc' leaves out Ethereum rows (the landing page speaks only about Bitcoin). */
   chain?: 'btc';
   sort: 'hot' | 'new';
   limit: number;

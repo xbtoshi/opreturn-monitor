@@ -15,6 +15,10 @@ export interface ParsedTx {
   outputs: ParsedOutput[];
   /** True when at least one output script starts with OP_RETURN. */
   hasOpReturn: boolean;
+  /** Display-order txid of vin[0]'s previous outpoint (null for coinbase or 0-input txs). */
+  vin0PrevTxid: string | null;
+  /** Output index of vin[0]'s previous outpoint (null for coinbase or 0-input txs). */
+  vin0PrevVout: number | null;
   /** Byte ranges of the non-witness serialization: [version][inputs+outputs][locktime]. */
   ranges: Array<[number, number]>;
 }
@@ -81,7 +85,9 @@ export function parseRawBlock(buf: Uint8Array, onlyOpReturn = true): ParsedBlock
     }
     const bodyStart = r.pos;
     const nIn = r.varint();
+    let vin0Pos = -1;
     for (let i = 0; i < nIn; i++) {
+      if (i === 0) vin0Pos = r.pos;
       r.skip(36); // outpoint
       r.skip(r.varint()); // scriptSig
       r.skip(4); // sequence
@@ -107,10 +113,37 @@ export function parseRawBlock(buf: Uint8Array, onlyOpReturn = true): ParsedBlock
     if (r.pos > buf.length) throw new Error(`truncated block at tx ${t}`);
 
     if (hasOpReturn || !onlyOpReturn) {
+      let vin0PrevTxid: string | null = null;
+      let vin0PrevVout: number | null = null;
+      if (vin0Pos >= 0) {
+        const prevVout =
+          (buf[vin0Pos + 32] |
+            (buf[vin0Pos + 33] << 8) |
+            (buf[vin0Pos + 34] << 16) |
+            (buf[vin0Pos + 35] << 24)) >>>
+          0;
+        let isCoinbase = prevVout === 0xffffffff;
+        if (isCoinbase) {
+          for (let k = 0; k < 32; k++) {
+            if (buf[vin0Pos + k] !== 0) {
+              isCoinbase = false;
+              break;
+            }
+          }
+        }
+        if (!isCoinbase) {
+          let hex = '';
+          for (let k = 31; k >= 0; k--) hex += buf[vin0Pos + k].toString(16).padStart(2, '0');
+          vin0PrevTxid = hex;
+          vin0PrevVout = prevVout;
+        }
+      }
       txs.push({
         index: t,
         outputs,
         hasOpReturn,
+        vin0PrevTxid,
+        vin0PrevVout,
         ranges: [
           [start, start + 4],
           [bodyStart, bodyEnd],

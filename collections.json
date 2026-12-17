@@ -188,8 +188,8 @@
     ]
   },
   {
-    "name": "Binance Hack (Ethereum) Bulletin Board",
-    "description": "The archive's only non-Bitcoin board. On 29 October 2026 Binance hot wallets were drained across several chains; on Ethereum the funds landed in wallets Etherscan labels \"Binance Hot Wallet Exploiter\". People write to the attacker by sending Ethereum transactions whose input data is plain text: victims' pleas, begging, praise, insults, offers. These are the four exploiter wallets people actually address (checked on 30 October 2026); the other labelled wallets only receive one sender's identical text every few minutes. Messages here are Ethereum input data, not OP_RETURN outputs.",
+    "name": "Binance Hack Bulletin Board",
+    "description": "On 29 October 2026 Binance hot wallets were drained across several chains; on 31 October the FBI attributed the theft of more than $6 billion to North Korea's \"TraderTraitor\" hackers. This board mixes two chains. On Ethereum, people write to the attacker by sending transactions whose input data is plain text, to the four exploiter wallets they actually address (checked on 30 October 2026; Etherscan labels them \"Binance Hot Wallet Exploiter\"). On Bitcoin, they etch OP_RETURN messages to the 19 BTC addresses in the FBI's alert and to one bc1p receiver of the hack: victims' pleas, begging, praise, insults, laundering offers. Bitcoin messages are archived from 29 October onward.",
     "slug": "binance-hack-ethereum-bulletin-board",
     "addresses": [
       {
@@ -207,6 +207,86 @@
       {
         "address": "0x7c8601d4645b93cea45f71e118a729332e6b5ca0",
         "label": "Binance Hot Wallet Exploiter (attacker's first wallet)"
+      },
+      {
+        "address": "bc1qxrxujwxfnvz040jw76d26zhjdg5jura7hs968s",
+        "label": "FBI-listed BTC address 1"
+      },
+      {
+        "address": "bc1qepc70u3u476vgvg3hfcwjgu4mecxe2uchs4lag",
+        "label": "FBI-listed BTC address 2"
+      },
+      {
+        "address": "bc1qdfhmlrdvg4tm87zjl0vyf0xflp5ql50q3g88gw",
+        "label": "FBI-listed BTC address 3"
+      },
+      {
+        "address": "bc1qnq6jj9jmlf3945m3l8s0kxnqehrsga300k8t3s",
+        "label": "FBI-listed BTC address 4"
+      },
+      {
+        "address": "bc1q42flhayrzy3zh8lkyevw8qcjduurt9a35wlsyx",
+        "label": "FBI-listed BTC address 5"
+      },
+      {
+        "address": "bc1qz8hdwv8gmml0u96dsvnzsagz6krjyzxmgxupdp",
+        "label": "FBI-listed BTC address 6"
+      },
+      {
+        "address": "bc1qm2j6v3247khlwzxl7p9vqnfkghcllyhv9wjaat",
+        "label": "FBI-listed BTC address 7"
+      },
+      {
+        "address": "bc1q0ts8gaf9ht0rr4u02hr56f8thndqsc4kmkmfv3",
+        "label": "FBI-listed BTC address 8"
+      },
+      {
+        "address": "bc1q2wvz0kcsn4hqmajwtey30ud27fl25w8pveznn6",
+        "label": "FBI-listed BTC address 9"
+      },
+      {
+        "address": "bc1qalwnl7dtaa73fsq5tyn0ghfy3fgfpqkt69tca8",
+        "label": "FBI-listed BTC address 10"
+      },
+      {
+        "address": "bc1qjwdw6vrzq4vf6hckutvx4ucj86awwv99mxnz7w",
+        "label": "FBI-listed BTC address 11"
+      },
+      {
+        "address": "bc1qs3aej5tmcdz0vctz8y9rjcxtxg8v5385577s56",
+        "label": "FBI-listed BTC address 12"
+      },
+      {
+        "address": "bc1q63qrfrpsg5hh0zzn3kp2xx9vljl7dq7tatsjxp",
+        "label": "FBI-listed BTC address 13"
+      },
+      {
+        "address": "bc1qs6xnmhar38z44g2za93pv8ygdcwurrh8l87w3v",
+        "label": "FBI-listed BTC address 14"
+      },
+      {
+        "address": "bc1qg3nrzpuvq2pxqx74tcrywr09dc208ze96n3t53",
+        "label": "FBI-listed BTC address 15"
+      },
+      {
+        "address": "bc1qf5cyvv9w50tx9xx9s3xwsne0z87wvjj9l8a35u",
+        "label": "FBI-listed BTC address 16"
+      },
+      {
+        "address": "bc1qm8v88m5fy6kuq9myva2eemwycxqd3e0zcrs2l8",
+        "label": "FBI-listed BTC address 17"
+      },
+      {
+        "address": "bc1qrg025e2pgx0rwya2kpgtj30972p64jt0hn6zyt",
+        "label": "FBI-listed BTC address 18"
+      },
+      {
+        "address": "bc1qxg0l4p6xc50zuv9cl5f0l0wmaxjpg8wcy7s9ra",
+        "label": "FBI-listed BTC address 19"
+      },
+      {
+        "address": "bc1p0f7wmcnesrapznymf9ljdn04pudgmh96sqtrm9vmgqxdh666fh8qvn63r7",
+        "label": "Binance hack BTC receiver (not on the FBI list)"
       }
     ]
   }

@@ -107,7 +107,7 @@ export function generateLlmsTxt(siteUrl: string, guides: Array<{ slug: string; t
   const LEARN_INDEX = guides.map((g) => `- [${g.title}](${siteUrl}/learn/${g.slug}) — ${g.description}`).join('\n') || `- ${siteUrl}/learn`;
   return `# The Permanent Record — Bitcoin OP_RETURN Monitor
 
-> opreturn.xyz is a real-time, high-availability monitor and historical archive for arbitrary data and messages embedded inside the Bitcoin blockchain via OP_RETURN outputs. It tracks active bulletin boards, hacker communications, dormant wallet notices, and cultural memorials, with AI categorization and high-performance edge caching. One collection, the Binance Hack (Ethereum) Bulletin Board, is the exception: it archives Ethereum transaction input data sent to the October 2026 Binance exploiter wallets, and its message hashes and addresses are 0x-prefixed.
+> opreturn.xyz is a real-time, high-availability monitor and historical archive for arbitrary data and messages embedded inside the Bitcoin blockchain via OP_RETURN outputs. It tracks active bulletin boards, hacker communications, dormant wallet notices, and cultural memorials, with AI categorization and high-performance edge caching. One collection, the Binance Hack Bulletin Board, also spans Ethereum: alongside Bitcoin OP_RETURN messages to the hack’s BTC addresses, it archives Ethereum transaction input data sent to the October 2026 Binance exploiter wallets, and those Ethereum message hashes and addresses are 0x-prefixed.
 
 ## What is Bitcoin OP_RETURN?
 
@@ -128,7 +128,7 @@ The archive focuses on addresses that have evolved into public bulletin boards:
 6. **Russian Intelligence Marking Campaign**: Addresses marked in 2022 via OP_RETURN as associated with GRU / SVR / FSB intelligence agencies.
 7. **Cultural Memorials & Digital Graffiti**: Permanent personal tributes, biblical verses, and vanity address communications.
 8. **Historical Hacker Negotiation Boards**: Historic addresses used for public bounty negotiations and victim-attacker dialogue.
-9. **Binance Hack (Ethereum) Bulletin Board**: Ethereum transaction input data (not OP_RETURN) sent to the four exploiter wallets people address after the 29 October 2026 Binance hot-wallet drain.
+9. **Binance Hack Bulletin Board**: the 29 October 2026 Binance hot-wallet drain, which the FBI attributes to North Korea's TraderTraitor. Two chains in one board: Ethereum transaction input data (not OP_RETURN) sent to the four exploiter wallets people address, and Bitcoin OP_RETURN messages to the 19 BTC addresses in the FBI's alert plus one more receiver.
 
 ## Protocol Registry (full-chain explorer)
 
@@ -223,12 +223,12 @@ export function generateLlmsFullTxt(
 
 ## 1. System Architecture
 
-The Permanent Record is an edge-native Bitcoin OP_RETURN monitor. One collection, the Binance Hack (Ethereum) Bulletin Board, is the exception: it archives Ethereum transaction input data sent to the October 2026 Binance exploiter wallets, read from a public Blockscout instance, with 0x-prefixed hashes and addresses. It is built on:
+The Permanent Record is an edge-native Bitcoin OP_RETURN monitor. One collection, the Binance Hack Bulletin Board, also spans Ethereum: alongside Bitcoin OP_RETURN messages to the hack’s BTC addresses, it archives Ethereum transaction input data sent to the October 2026 Binance exploiter wallets, read from a public Blockscout instance, with 0x-prefixed hashes and addresses for those Ethereum rows. It is built on:
 - **Cloudflare Workers**: High-performance V8 isolate runtime handling HTTP routing, content negotiation, and SSR.
 - **Cloudflare D1 (SQLite)**: Globally replicated database storing collections, monitored addresses, and classified messages.
 - **Hono**: Ultrafast, zero-dependency web framework.
 - **mempool.space API**: Multi-endpoint live blockchain polling (confirmed and unconfirmed mempool transactions).
-- **Blockscout API (eth.blockscout.com)**: Polls the Ethereum board's watched wallets for text input data.
+- **Blockscout API (eth.blockscout.com)**: Polls the Binance board's Ethereum wallets for text input data.
 - **Edge Resvg (WASM)**: On-demand serverless generation of OpenGraph PNG social cards.
 - **Proof-of-Work Mining (16-bit SHA-256)**: Client-side spam mitigation for likes and address suggestions.
 
@@ -500,7 +500,7 @@ export function generateOpenApiJson(siteUrl: string): Record<string, unknown> {
       title: 'The Permanent Record API',
       version: '1.0.0',
       description:
-        'REST API for querying Bitcoin OP_RETURN messages, monitored addresses, curated collections, and classifications. One collection, the Binance Hack (Ethereum) Bulletin Board, is the exception: it archives Ethereum transaction input data sent to the October 2026 Binance exploiter wallets, and its message hashes and addresses are 0x-prefixed.',
+        'REST API for querying Bitcoin OP_RETURN messages, monitored addresses, curated collections, and classifications. One collection, the Binance Hack Bulletin Board, also spans Ethereum: alongside Bitcoin OP_RETURN messages to the hack’s BTC addresses, it archives Ethereum transaction input data sent to the October 2026 Binance exploiter wallets, and those Ethereum message hashes and addresses are 0x-prefixed.',
     },
     servers: [{ url: siteUrl }],
     paths: {
@@ -1432,7 +1432,7 @@ export function renderCategoryMarkdown(
   count: number
 ): string {
   let md = `# Category: ${categoryName}\n\n`;
-  md += `${count} archived messages classified under this taxonomy: Bitcoin OP_RETURN text, plus the one Ethereum board.\n\n`;
+  md += `${count} archived messages classified under this taxonomy: Bitcoin OP_RETURN text, plus Ethereum input data on the Binance hack board.\n\n`;
   md += `- [Browse Feed](${siteUrl}/feed)\n`;
   return md;
 }

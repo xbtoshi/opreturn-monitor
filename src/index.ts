@@ -1457,7 +1457,7 @@ app.get('/feed', async (c) => {
   return c.html(
     renderIndex({
       title: 'All transmissions \u2014 The Permanent Record',
-      description: 'Every monitored message, live from the Bitcoin chain, plus the Binance hack board on Ethereum.',
+      description: 'Every monitored message, live from the Bitcoin chain, plus the Binance hack board’s Ethereum messages.',
       url: origin + '/feed',
       image: origin + '/og/default.png',
       jsonLd: crumbs,
@@ -1603,7 +1603,7 @@ app.get('/rooms', async (c) => {
   return c.html(
     renderIndex({
       title: 'Chat rooms \u2014 The Permanent Record',
-      description: 'Every collection is a chat room: the on-chain OP_RETURN conversation between monitored addresses and everyone writing to them.',
+      description: 'Every collection is a chat room: the on-chain conversation between monitored addresses and everyone writing to them.',
       url: origin + '/rooms',
       image: origin + '/og/default.png',
       jsonLd: crumbs,
@@ -1868,7 +1868,7 @@ app.get('/c/:slug/chat', async (c) => {
   return c.html(
     renderIndex({
       title: `${col.name} \u2014 chat room`,
-      description: `The whole on-chain conversation, oldest to newest: ${col.message_count} OP_RETURN messages between ${col.address_count} monitored addresses and everyone writing to them.`,
+      description: `The whole on-chain conversation, oldest to newest: ${col.message_count} messages between ${col.address_count} monitored addresses and everyone writing to them.`,
       url: `${origin}/c/${slug}/chat`,
       image: `${origin}/og/chat/collection/${slug}.png`,
       jsonLd: crumbs,

@@ -361,8 +361,18 @@ describe('cron wiring', () => {
   it('passes labelled Ethereum addresses to the watch after the board poll, and cannot fail the run', () => {
     const src = readFileSync(new URL('../src/cron.ts', import.meta.url), 'utf8');
     expect(src).toContain("map((a) => ({ address: a.address, label: a.label }))");
-    expect(src.indexOf("lap('evm')")).toBeLessThan(src.indexOf('watchEvmOutflows(env, watched).catch('));
+    expect(src.indexOf('phase.evm =')).toBeLessThan(src.indexOf('watchEvmOutflows(env, watched).catch('));
     expect(src).toContain('watch_alerts: watch.alerts');
+  });
+
+  it('runs the Ethereum side alongside the Bitcoin poll and joins it before the later phases', () => {
+    const src = readFileSync(new URL('../src/cron.ts', import.meta.url), 'utf8');
+    const start = src.indexOf('const ethSide = (async () => {');
+    expect(start).toBeGreaterThan(-1);
+    expect(start).toBeLessThan(src.indexOf('fetchAddressTxs(hosts, a.address)'));
+    const join = src.indexOf('const { evm, watch } = await ethSide;');
+    expect(join).toBeGreaterThan(src.indexOf("lap('poll')"));
+    expect(join).toBeLessThan(src.indexOf('reparseLegacy(env.DB'));
   });
 });
 

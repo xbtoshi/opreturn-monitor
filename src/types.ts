@@ -9,8 +9,8 @@ export interface Collection {
 export interface CollectionWithStats extends Collection {
   address_count: number;
   message_count: number;
-  /** 'eth' when the collection watches Ethereum addresses (only the Binance hack board), else 'btc'. */
-  chain?: 'btc' | 'eth';
+  /** From address formats (db.deriveChain): 'mixed' = Ethereum and Bitcoin addresses (the Binance hack board). */
+  chain?: 'btc' | 'eth' | 'mixed';
 }
 
 export interface Address {
@@ -118,7 +118,7 @@ export interface Env {
   INDEXNOW_HUB_URL?: string;
   /** The host the hub enrolled us under (defaults to SITE_URL's host). */
   INDEXNOW_HOST?: string;
-  /** Blockscout instance for the Ethereum board (default https://eth.blockscout.com). */
+  /** Blockscout instance for the Binance board's Ethereum wallets (default https://eth.blockscout.com). */
   ETH_BLOCKSCOUT_URL?: string;
   /** Optional free Blockscout API key; the keyless limit is shared across Cloudflare egress IPs. */
   ETH_BLOCKSCOUT_API_KEY?: string;
@@ -151,7 +151,7 @@ export interface RunSummary {
   phase_ms: Record<string, number>;
   /** IndexNow push result for this run (see src/indexnow.ts). */
   indexnow?: { skipped?: string; attempted: number; queued: number; error?: string };
-  /** Ethereum board poll (src/evm.ts): new rows and failed address fetches this run. */
+  /** Binance board Ethereum poll (src/evm.ts): new rows and failed address fetches this run. */
   evm_inserted?: number;
   evm_failed?: number;
   /** Hack-wallet movement watch (src/watch.ts): alerts sent, and whether any signal is not being read. */
