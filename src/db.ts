@@ -103,7 +103,7 @@ export function clearAggregateMemo(prefix = ''): void {
 }
 
 /** After a write: forget an aggregate here and in agg_cache so every isolate recomputes it. */
-async function invalidateAggregate(db: D1Database, key: string): Promise<void> {
+export async function invalidateAggregate(db: D1Database, key: string): Promise<void> {
   clearAggregateMemo(key);
   await db.prepare('DELETE FROM agg_cache WHERE key = ?').bind(key).run().catch(() => undefined);
 }
@@ -280,13 +280,15 @@ async function loadTickRollup(db: D1Database, protocol: string | undefined, limi
  * pages read the small tables. Cron calls this every {@link STATS_WINDOW_TTL_MS}.
  * Returns false when the stored rollup is still fresh.
  */
-export async function refreshStatsRollupIfStale(db: D1Database, now = Date.now()): Promise<boolean> {
-  const row = await db
-    .prepare('SELECT at FROM agg_cache WHERE key = ?')
-    .bind(STATS_ROLLUP_KEY)
-    .first<{ at: number }>()
-    .catch(() => null);
-  if (row && now - Number(row.at) < STATS_WINDOW_TTL_MS) return false;
+export async function refreshStatsRollupIfStale(db: D1Database, now = Date.now(), force = false): Promise<boolean> {
+  if (!force) {
+    const row = await db
+      .prepare('SELECT at FROM agg_cache WHERE key = ?')
+      .bind(STATS_ROLLUP_KEY)
+      .first<{ at: number }>()
+      .catch(() => null);
+    if (row && now - Number(row.at) < STATS_WINDOW_TTL_MS) return false;
+  }
   await db.batch([
     db.prepare('DELETE FROM protocol_stats'),
     db.prepare('DELETE FROM tick_stats'),
@@ -462,9 +464,24 @@ export async function getMessages(
   db: D1Database,
   opts: GetMessagesOpts
 ): Promise<{ messages: Message[]; next_before: string | null }> {
-  const viaOps = Boolean(opts.protocol || opts.tick);
-  if (!viaOps && (opts.collectionId || opts.address)) return getMessagesByBranches(db, opts);
+  if (opts.tick) return getMessagesByTick(db, opts);
+  if (opts.protocol && !opts.collectionId && !opts.address && opts.blockHeight == null) {
+    return getMessagesByProtocol(db, opts, opts.protocol, true);
+  }
+  if (
+    !opts.protocol &&
+    opts.kind === 'text' &&
+    !opts.category &&
+    !opts.collectionId &&
+    !opts.address &&
+    opts.blockHeight == null
+  ) {
+    return getMessagesByProtocol(db, opts, 'text', false);
+  }
+  if (!opts.protocol && (opts.collectionId || opts.address)) return getMessagesByBranches(db, opts);
+  if (!opts.protocol && opts.category && opts.blockHeight == null) return getMessagesByCategory(db, opts);
 
+  const viaOps = Boolean(opts.protocol);
   const { where, params } = messageFilters(opts);
   // A block holds at most a few hundred rows, but the planner would rather walk
   // idx_messages_new / idx_messages_hot (both lead with is_dup) over the whole
@@ -472,19 +489,12 @@ export async function getMessages(
   where.unshift(opts.blockHeight != null && !viaOps ? '+m.is_dup = 0' : 'm.is_dup = 0');
   const cur = opts.before ? decodeCursor(opts.before) : null;
 
-  // Driving row for ordering + cursor: the op row when filtering by protocol/tick.
   const tsCol = viaOps ? 'o.ts' : 'm.ts';
   const idCol = viaOps ? 'o.id' : 'm.id';
 
-  if (viaOps) {
-    if (opts.protocol) {
-      where.push('o.protocol = ?');
-      params.push(opts.protocol);
-    }
-    if (opts.tick) {
-      where.push('o.tick = ?');
-      params.push(opts.tick);
-    }
+  if (viaOps && opts.protocol) {
+    where.push('o.protocol = ?');
+    params.push(opts.protocol);
   }
   if (cur) {
     const timeKey = `(${tsCol} < ? OR (${tsCol} = ? AND ${idCol} < ?))`;
@@ -499,11 +509,6 @@ export async function getMessages(
 
   const order =
     opts.sort === 'hot' ? `m.likes DESC, ${tsCol} DESC, ${idCol} DESC` : `${tsCol} DESC, ${idCol} DESC`;
-  // A tx with two ops of the same protocol yields two op rows; over-fetch a
-  // little and collapse by txid below. (A tx whose two matching ops straddle
-  // a page boundary can appear on both pages; rare enough to accept.)
-  // One extra row tells us whether a next page exists, so a feed whose size is
-  // an exact multiple of the page size does not end in an empty page.
   const fetchLimit = viaOps ? opts.limit * 2 + 1 : opts.limit + 1;
   params.push(fetchLimit);
 
@@ -522,6 +527,14 @@ export async function getMessages(
     .bind(...params)
     .all<Record<string, unknown>>();
 
+  return finalizeFeedPage(results, opts.limit, viaOps ? fetchLimit : 0);
+}
+
+function finalizeFeedPage(
+  results: Record<string, unknown>[],
+  limit: number,
+  overfetchFloor = 0
+): { messages: Message[]; next_before: string | null } {
   const seen = new Set<string>();
   const messages: Message[] = [];
   let last: Record<string, unknown> | null = null;
@@ -529,7 +542,7 @@ export async function getMessages(
   for (const r of results) {
     const txid = str(r, 'txid');
     if (seen.has(txid)) continue;
-    if (messages.length >= opts.limit) {
+    if (messages.length >= limit) {
       more = true;
       break;
     }
@@ -537,15 +550,266 @@ export async function getMessages(
     last = r;
     messages.push(mapFeedRow(r));
   }
-  // Over-fetched op rows may all have collapsed into already-listed txids; the
-  // page is still "full" then, so keep a cursor rather than lose the tail.
-  if (!more && viaOps && results.length >= fetchLimit) more = true;
-
+  if (!more && overfetchFloor > 0 && results.length >= overfetchFloor) more = true;
   let next_before: string | null = null;
   if (last && more) {
     next_before = encodeCursor({ likes: num(last, 'likes'), ts: num(last, 'cur_ts'), id: num(last, 'cur_id') });
   }
   return { messages, next_before };
+}
+
+/**
+ * Protocol feed (/p/:protocol) and global human-text feed (/feed).
+ * Walks idx_messages_proto_feed (and idx_messages_proto_liked for sort='hot')
+ * directly over non-dup representatives in O(limit), merging secondary_ops for
+ * multi-protocol txs (e.g. ico-20 + crc-20 $LEAF mints).
+ */
+async function getMessagesByProtocol(
+  db: D1Database,
+  opts: GetMessagesOpts,
+  protocol: string,
+  includeSecondary: boolean
+): Promise<{ messages: Message[]; next_before: string | null }> {
+  const cur = opts.before ? decodeCursor(opts.before) : null;
+  const extraWhere: string[] = [];
+  const extraParams: unknown[] = [];
+  if (opts.category) {
+    extraWhere.push('m.category = ?');
+    extraParams.push(opts.category);
+  }
+  if (opts.chain === 'btc') extraWhere.push("m.txid NOT LIKE '0x%'");
+  const extraSql = extraWhere.length ? ' AND ' + extraWhere.join(' AND ') : '';
+  const fetchLimit = opts.limit + 1;
+  const stmts: D1PreparedStatement[] = [];
+
+  if (opts.sort === 'new') {
+    const curSql = cur ? ' AND (m.ts < ? OR (m.ts = ? AND m.id < ?))' : '';
+    const curArgs = cur ? [cur.ts, cur.ts, cur.id] : [];
+    stmts.push(
+      db
+        .prepare(
+          `SELECT ${MESSAGE_COLUMNS}, m.ts AS cur_ts, m.id AS cur_id
+             FROM messages m INDEXED BY idx_messages_proto_feed
+             LEFT JOIN addresses a ON a.address = m.monitored_address
+            WHERE m.protocol = ? AND m.is_dup = 0${extraSql}${curSql}
+            ORDER BY m.ts DESC, m.id DESC
+            LIMIT ?`
+        )
+        .bind(protocol, ...extraParams, ...curArgs, fetchLimit)
+    );
+    if (includeSecondary) {
+      const secCurSql = cur ? ' AND s.ts <= ? AND (m.ts < ? OR (m.ts = ? AND m.id < ?))' : '';
+      const secCurArgs = cur ? [cur.ts, cur.ts, cur.ts, cur.id] : [];
+      stmts.push(
+        db
+          .prepare(
+            `SELECT ${MESSAGE_COLUMNS}, m.ts AS cur_ts, m.id AS cur_id
+               FROM secondary_ops s INDEXED BY idx_secondary_ops_feed
+               CROSS JOIN messages m ON m.txid = s.txid
+               LEFT JOIN addresses a ON a.address = m.monitored_address
+              WHERE s.protocol = ? AND m.is_dup = 0${extraSql}${secCurSql}
+              ORDER BY s.ts DESC
+              LIMIT ?`
+          )
+          .bind(protocol, ...extraParams, ...secCurArgs, Math.max(fetchLimit, 32))
+      );
+    }
+  } else {
+    if (!cur || cur.likes > 0) {
+      const likedCurSql = cur
+        ? ' AND (m.likes < ? OR (m.likes = ? AND (m.ts < ? OR (m.ts = ? AND m.id < ?))))'
+        : '';
+      const likedCurArgs = cur ? [cur.likes, cur.likes, cur.ts, cur.ts, cur.id] : [];
+      stmts.push(
+        db
+          .prepare(
+            `SELECT ${MESSAGE_COLUMNS}, m.ts AS cur_ts, m.id AS cur_id
+               FROM messages m INDEXED BY idx_messages_proto_liked
+               LEFT JOIN addresses a ON a.address = m.monitored_address
+              WHERE m.protocol = ? AND m.is_dup = 0 AND m.likes > 0${extraSql}${likedCurSql}
+              ORDER BY m.likes DESC, m.ts DESC, m.id DESC
+              LIMIT ?`
+          )
+          .bind(protocol, ...extraParams, ...likedCurArgs, fetchLimit)
+      );
+      if (includeSecondary) {
+        stmts.push(
+          db
+            .prepare(
+              `SELECT ${MESSAGE_COLUMNS}, m.ts AS cur_ts, m.id AS cur_id
+                 FROM messages m INDEXED BY idx_messages_liked
+                 CROSS JOIN secondary_ops s ON s.protocol = ? AND s.txid = m.txid
+                 LEFT JOIN addresses a ON a.address = m.monitored_address
+                WHERE m.is_dup = 0 AND m.likes > 0${extraSql}${likedCurSql}
+                ORDER BY m.likes DESC, m.ts DESC, m.id DESC
+                LIMIT ?`
+            )
+            .bind(protocol, ...extraParams, ...likedCurArgs, fetchLimit)
+        );
+      }
+    }
+    const zeroCurSql = cur && cur.likes === 0 ? ' AND (m.ts < ? OR (m.ts = ? AND m.id < ?))' : '';
+    const zeroCurArgs = cur && cur.likes === 0 ? [cur.ts, cur.ts, cur.id] : [];
+    stmts.push(
+      db
+        .prepare(
+          `SELECT ${MESSAGE_COLUMNS}, m.ts AS cur_ts, m.id AS cur_id
+             FROM messages m INDEXED BY idx_messages_proto_feed
+             LEFT JOIN addresses a ON a.address = m.monitored_address
+            WHERE m.protocol = ? AND m.is_dup = 0 AND +m.likes = 0${extraSql}${zeroCurSql}
+            ORDER BY m.ts DESC, m.id DESC
+            LIMIT ?`
+        )
+        .bind(protocol, ...extraParams, ...zeroCurArgs, fetchLimit)
+    );
+    if (includeSecondary) {
+      const secZeroCurSql =
+        cur && cur.likes === 0 ? ' AND s.ts <= ? AND (m.ts < ? OR (m.ts = ? AND m.id < ?))' : '';
+      const secZeroCurArgs = cur && cur.likes === 0 ? [cur.ts, cur.ts, cur.ts, cur.id] : [];
+      stmts.push(
+        db
+          .prepare(
+            `SELECT ${MESSAGE_COLUMNS}, m.ts AS cur_ts, m.id AS cur_id
+               FROM secondary_ops s INDEXED BY idx_secondary_ops_feed
+               CROSS JOIN messages m ON m.txid = s.txid
+               LEFT JOIN addresses a ON a.address = m.monitored_address
+              WHERE s.protocol = ? AND m.is_dup = 0 AND +m.likes = 0${extraSql}${secZeroCurSql}
+              ORDER BY s.ts DESC
+              LIMIT ?`
+          )
+          .bind(protocol, ...extraParams, ...secZeroCurArgs, Math.max(fetchLimit, 32))
+      );
+    }
+  }
+
+  const batches = await db.batch<Record<string, unknown>>(stmts);
+  const merged: Record<string, unknown>[] = [];
+  for (const b of batches) merged.push(...b.results);
+  merged.sort((x, y) => {
+    if (opts.sort === 'hot') {
+      const dl = num(y, 'likes') - num(x, 'likes');
+      if (dl !== 0) return dl;
+    }
+    return num(y, 'cur_ts') - num(x, 'cur_ts') || num(y, 'cur_id') - num(x, 'cur_id');
+  });
+  return finalizeFeedPage(merged, opts.limit);
+}
+
+/**
+ * Ticker feed (/tick/:tick). Pins idx_ops_tick_ts as the driving index with
+ * CROSS JOIN messages (and two-phase idx_messages_liked + idx_ops_tick_ts for
+ * sort='hot') so SQLite never flips messages to the outer loop or temp-sorts.
+ */
+async function getMessagesByTick(
+  db: D1Database,
+  opts: GetMessagesOpts
+): Promise<{ messages: Message[]; next_before: string | null }> {
+  const tick = opts.tick!;
+  const cur = opts.before ? decodeCursor(opts.before) : null;
+  const { where: mWhere, params: mParams } = messageFilters(opts);
+  const protoSql = opts.protocol ? ' AND o.protocol = ?' : '';
+  const protoArgs = opts.protocol ? [opts.protocol] : [];
+  const extraSql = mWhere.length ? ' AND ' + mWhere.join(' AND ') : '';
+  const fetchLimit = opts.limit * 2 + 1;
+
+  if (opts.sort === 'new') {
+    const curSql = cur ? ' AND (o.ts < ? OR (o.ts = ? AND o.id < ?))' : '';
+    const curArgs = cur ? [cur.ts, cur.ts, cur.id] : [];
+    const { results } = await db
+      .prepare(
+        `SELECT ${MESSAGE_COLUMNS}, o.ts AS cur_ts, o.id AS cur_id
+           FROM ops o INDEXED BY idx_ops_tick_ts
+           CROSS JOIN messages m ON m.txid = o.txid
+           LEFT JOIN addresses a ON a.address = m.monitored_address
+          WHERE o.tick = ? AND +m.is_dup = 0${protoSql}${extraSql}${curSql}
+          ORDER BY o.ts DESC, o.id DESC
+          LIMIT ?`
+      )
+      .bind(tick, ...protoArgs, ...mParams, ...curArgs, fetchLimit)
+      .all<Record<string, unknown>>();
+    return finalizeFeedPage(results, opts.limit, fetchLimit);
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+  if (!cur || cur.likes > 0) {
+    const likedCurSql = cur
+      ? ' AND (m.likes < ? OR (m.likes = ? AND (m.ts < ? OR (m.ts = ? AND m.id < ?))))'
+      : '';
+    const likedCurArgs = cur ? [cur.likes, cur.likes, cur.ts, cur.ts, cur.id] : [];
+    stmts.push(
+      db
+        .prepare(
+          `SELECT ${MESSAGE_COLUMNS}, m.ts AS cur_ts, m.id AS cur_id
+             FROM messages m INDEXED BY idx_messages_liked
+             CROSS JOIN ops o INDEXED BY idx_ops_txid ON o.txid = m.txid
+             LEFT JOIN addresses a ON a.address = m.monitored_address
+            WHERE m.is_dup = 0 AND m.likes > 0 AND o.tick = ?${protoSql}${extraSql}${likedCurSql}
+            ORDER BY m.likes DESC, m.ts DESC, m.id DESC
+            LIMIT ?`
+        )
+        .bind(tick, ...protoArgs, ...mParams, ...likedCurArgs, fetchLimit)
+    );
+  }
+  const zeroCurSql = cur && cur.likes === 0 ? ' AND (o.ts < ? OR (o.ts = ? AND o.id < ?))' : '';
+  const zeroCurArgs = cur && cur.likes === 0 ? [cur.ts, cur.ts, cur.id] : [];
+  stmts.push(
+    db
+      .prepare(
+        `SELECT ${MESSAGE_COLUMNS}, o.ts AS cur_ts, o.id AS cur_id
+           FROM ops o INDEXED BY idx_ops_tick_ts
+           CROSS JOIN messages m ON m.txid = o.txid
+           LEFT JOIN addresses a ON a.address = m.monitored_address
+          WHERE o.tick = ? AND +m.is_dup = 0 AND +m.likes = 0${protoSql}${extraSql}${zeroCurSql}
+          ORDER BY o.ts DESC, o.id DESC
+          LIMIT ?`
+      )
+      .bind(tick, ...protoArgs, ...mParams, ...zeroCurArgs, fetchLimit)
+  );
+  const batches = await db.batch<Record<string, unknown>>(stmts);
+  const combined: Record<string, unknown>[] = [];
+  let hitCap = false;
+  for (const b of batches) {
+    combined.push(...b.results);
+    if (b.results.length >= fetchLimit) hitCap = true;
+  }
+  return finalizeFeedPage(combined, opts.limit, hitCap ? combined.length : 0);
+}
+
+/** Category feed (/cat/:slug). Pins idx_messages_cat_hot / idx_messages_cat_new. */
+async function getMessagesByCategory(
+  db: D1Database,
+  opts: GetMessagesOpts
+): Promise<{ messages: Message[]; next_before: string | null }> {
+  const cur = opts.before ? decodeCursor(opts.before) : null;
+  const where: string[] = ['m.category IS NOT NULL', 'm.category = ?', 'm.is_dup = 0'];
+  const params: unknown[] = [opts.category!];
+  if (opts.kind === 'text') where.push("m.protocol = 'text'");
+  if (opts.chain === 'btc') where.push("m.txid NOT LIKE '0x%'");
+  if (cur) {
+    const timeKey = '(m.ts < ? OR (m.ts = ? AND m.id < ?))';
+    if (opts.sort === 'hot') {
+      where.push(`(m.likes < ? OR (m.likes = ? AND ${timeKey}))`);
+      params.push(cur.likes, cur.likes, cur.ts, cur.ts, cur.id);
+    } else {
+      where.push(timeKey);
+      params.push(cur.ts, cur.ts, cur.id);
+    }
+  }
+  const idx = opts.sort === 'hot' ? 'idx_messages_cat_hot' : 'idx_messages_cat_new';
+  const order = opts.sort === 'hot' ? 'm.likes DESC, m.ts DESC, m.id DESC' : 'm.ts DESC, m.id DESC';
+  params.push(opts.limit + 1);
+  const { results } = await db
+    .prepare(
+      `SELECT ${MESSAGE_COLUMNS}, m.ts AS cur_ts, m.id AS cur_id
+         FROM messages m INDEXED BY ${idx}
+         LEFT JOIN addresses a ON a.address = m.monitored_address
+        WHERE ${where.join(' AND ')}
+        ORDER BY ${order}
+        LIMIT ?`
+    )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  return finalizeFeedPage(results, opts.limit);
 }
 
 /**
@@ -857,6 +1121,42 @@ export interface GroupKey {
   content_hash: string;
 }
 
+export interface PollTxStatus {
+  is_mempool: number;
+  block_height: number | null;
+  monitored_address: string | null;
+  sender: string | null;
+  recipient: string | null;
+  fee_sats: number | null;
+}
+
+/** Existing confirmation and attribution fields for polled txids, so complete confirmed rows skip writes altogether. */
+export async function pollStatusForTxids(db: D1Database, txids: string[]): Promise<Map<string, PollTxStatus>> {
+  const out = new Map<string, PollTxStatus>();
+  const uniq = [...new Set(txids)];
+  for (let i = 0; i < uniq.length; i += 90) {
+    const chunk = uniq.slice(i, i + 90);
+    const { results } = await db
+      .prepare(
+        `SELECT txid, is_mempool, block_height, monitored_address, sender, recipient, fee_sats
+           FROM messages WHERE txid IN (${chunk.map(() => '?').join(',')})`
+      )
+      .bind(...chunk)
+      .all<Record<string, unknown>>();
+    for (const r of results) {
+      out.set(str(r, 'txid'), {
+        is_mempool: num(r, 'is_mempool'),
+        block_height: nullableNum(r, 'block_height'),
+        monitored_address: nullableStr(r, 'monitored_address'),
+        sender: nullableStr(r, 'sender'),
+        recipient: nullableStr(r, 'recipient'),
+        fee_sats: nullableNum(r, 'fee_sats'),
+      });
+    }
+  }
+  return out;
+}
+
 /** The subset of these txids already in messages (chunks stay under D1's bind limit). */
 export async function knownTxids(db: D1Database, txids: string[]): Promise<Set<string>> {
   const out = new Set<string>();
@@ -904,7 +1204,15 @@ export function insertMessageStatements(db: D1Database, msg: NewMessage): D1Prep
   // Runes / opaque payloads are census-only: they never become ops rows, so
   // /api/protocols cannot grow a "Runes" entry from the rare tx that mixes a
   // runestone with a storable op.
-  for (const op of msg.ops) if (!COUNT_ONLY_PROTOCOLS.has(op.protocol)) stmts.push(insertOpStatement(db, msg.txid, op, ts));
+  const secondary = new Set<string>();
+  for (const op of msg.ops) {
+    if (COUNT_ONLY_PROTOCOLS.has(op.protocol)) continue;
+    stmts.push(insertOpStatement(db, msg.txid, op, ts));
+    if (op.protocol !== msg.protocol && !secondary.has(op.protocol)) {
+      secondary.add(op.protocol);
+      stmts.push(insertSecondaryOpStatement(db, op.protocol, msg.txid, ts));
+    }
+  }
   return stmts;
 }
 
@@ -915,6 +1223,17 @@ export function insertOpStatement(db: D1Database, txid: string, op: DecodedOp, t
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(txid, op.vout, op.protocol, op.op, op.tick, op.amount, op.payload_hex || null, ts);
+}
+
+export function insertSecondaryOpStatement(
+  db: D1Database,
+  protocol: string,
+  txid: string,
+  ts: number
+): D1PreparedStatement {
+  return db
+    .prepare('INSERT OR IGNORE INTO secondary_ops (protocol, txid, ts) VALUES (?, ?, ?)')
+    .bind(protocol, txid, ts);
 }
 
 /**
@@ -936,32 +1255,60 @@ export async function insertMessage(db: D1Database, msg: NewMessage): Promise<bo
 
 /** The poll path re-sees a tx block ingestion already stored: attribute and fill blanks. */
 async function adoptExisting(db: D1Database, msg: NewMessage): Promise<void> {
+  const prev = await db
+    .prepare(
+      `SELECT address, content_hash, monitored_address, sender, recipient, fee_sats, fee_rate, block_height, is_mempool
+         FROM messages WHERE txid = ?`
+    )
+    .bind(msg.txid)
+    .first<Record<string, unknown>>();
+  if (!prev) return;
+
+  const needMonitored = Boolean(msg.monitored_address && prev.monitored_address == null);
+  const needSender = Boolean(msg.sender && prev.sender == null);
+  const needRecipient = Boolean(msg.recipient && prev.recipient == null);
+  const needFee = (msg.fee_sats != null && prev.fee_sats == null) || (msg.fee_rate != null && prev.fee_rate == null);
+  const needConfirm = !msg.is_mempool && (num(prev, 'is_mempool') === 1 || prev.block_height == null);
+
+  if (!needMonitored && !needSender && !needRecipient && !needFee && !needConfirm) return;
+
   const stmts: D1PreparedStatement[] = [];
-  if (msg.monitored_address) {
+  if (needMonitored) {
     stmts.push(
       db
         .prepare('UPDATE messages SET monitored_address = ? WHERE txid = ? AND monitored_address IS NULL')
         .bind(msg.monitored_address, msg.txid)
     );
   }
-  stmts.push(
-    db
-      .prepare(
-        `UPDATE messages
-            SET sender = COALESCE(sender, ?),
-                recipient = COALESCE(recipient, ?),
-                fee_sats = COALESCE(fee_sats, ?),
-                fee_rate = COALESCE(fee_rate, ?),
-                block_height = COALESCE(block_height, ?)
-          WHERE txid = ?`
-      )
-      .bind(msg.sender, msg.recipient, msg.fee_sats, msg.fee_rate, msg.block_height, msg.txid)
-  );
-  if (!msg.is_mempool) stmts.push(confirmStatement(db, msg.txid, msg.block_time, msg.block_height));
+  if (needSender || needRecipient || needFee) {
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE messages
+              SET sender = COALESCE(sender, ?),
+                  recipient = COALESCE(recipient, ?),
+                  fee_sats = COALESCE(fee_sats, ?),
+                  fee_rate = COALESCE(fee_rate, ?),
+                  block_height = COALESCE(block_height, ?)
+            WHERE txid = ?`
+        )
+        .bind(msg.sender, msg.recipient, msg.fee_sats, msg.fee_rate, msg.block_height, msg.txid)
+    );
+  }
+  if (needConfirm) {
+    stmts.push(confirmStatement(db, msg.txid, msg.block_time, msg.block_height));
+    if (msg.block_time != null) {
+      stmts.push(db.prepare('UPDATE ops SET ts = ? WHERE txid = ? AND ts != ?').bind(msg.block_time, msg.txid, msg.block_time));
+      stmts.push(
+        db.prepare('UPDATE secondary_ops SET ts = ? WHERE txid = ? AND ts != ?').bind(msg.block_time, msg.txid, msg.block_time)
+      );
+    }
+  }
   await db.batch(stmts);
   // A sender that just became known may be a monitored party, which changes
   // whether this row may be collapsed; settle its group.
-  if (msg.sender) await recomputeGroups(db, await groupsForTxids(db, [msg.txid]));
+  const hash = nullableStr(prev, 'content_hash');
+  if (needSender && hash) await recomputeGroups(db, [{ address: str(prev, 'address'), content_hash: hash }]);
 }
 
 /**
@@ -1088,6 +1435,7 @@ export async function deleteByTxids(db: D1Database, txids: string[]): Promise<vo
     const marks = chunk.map(() => '?').join(',');
     await db.batch([
       db.prepare(`DELETE FROM votes WHERE message_id IN (SELECT id FROM messages WHERE txid IN (${marks}))`).bind(...chunk),
+      db.prepare(`DELETE FROM secondary_ops WHERE txid IN (${marks})`).bind(...chunk),
       db.prepare(`DELETE FROM ops WHERE txid IN (${marks})`).bind(...chunk),
       db.prepare(`DELETE FROM messages WHERE txid IN (${marks})`).bind(...chunk),
     ]);
@@ -1109,7 +1457,7 @@ export interface ReparseRow {
 /** Rows stored before the protocol registry existed, oldest first. */
 export async function listMessagesNeedingReparse(db: D1Database, limit: number): Promise<ReparseRow[]> {
   const { results } = await db
-    .prepare('SELECT id, txid, address, content, ts FROM messages WHERE protocol IS NULL ORDER BY id ASC LIMIT ?')
+    .prepare('SELECT id, txid, address, content, ts FROM messages INDEXED BY idx_messages_reparse WHERE protocol IS NULL ORDER BY id ASC LIMIT ?')
     .bind(limit)
     .all<Record<string, unknown>>();
   return results.map((r) => ({
@@ -1123,14 +1471,24 @@ export async function listMessagesNeedingReparse(db: D1Database, limit: number):
 
 /** Rows filed as text, or never parsed, keyset-paged, for re-running newer detectors over them. */
 export async function listTextRowsForReparse(db: D1Database, after: number, limit: number): Promise<ReparseRow[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT id, txid, address, content, ts, protocol FROM messages
-        WHERE id > ? AND (protocol = 'text' OR protocol IS NULL) AND txid NOT LIKE '0x%' ORDER BY id ASC LIMIT ?`
-    )
-    .bind(after, limit)
-    .all<Record<string, unknown>>();
-  return results.map((r) => ({
+  const [textRes, nullRes] = await db.batch<Record<string, unknown>>([
+    db
+      .prepare(
+        `SELECT id, txid, address, content, ts, protocol FROM messages INDEXED BY idx_messages_text_id
+          WHERE protocol = 'text' AND id > ? AND txid NOT LIKE '0x%'
+          ORDER BY id ASC LIMIT ?`
+      )
+      .bind(after, limit),
+    db
+      .prepare(
+        `SELECT id, txid, address, content, ts, protocol FROM messages INDEXED BY idx_messages_reparse
+          WHERE protocol IS NULL AND id > ? AND txid NOT LIKE '0x%'
+          ORDER BY id ASC LIMIT ?`
+      )
+      .bind(after, limit),
+  ]);
+  const merged = [...textRes.results, ...nullRes.results].sort((a, b) => num(a, 'id') - num(b, 'id')).slice(0, limit);
+  return merged.map((r) => ({
     id: num(r, 'id'),
     txid: str(r, 'txid'),
     address: str(r, 'address'),
@@ -1138,6 +1496,84 @@ export async function listTextRowsForReparse(db: D1Database, after: number, limi
     ts: num(r, 'ts'),
     protocol: nullableStr(r, 'protocol'),
   }));
+}
+
+export interface ReparseWrite {
+  row: ReparseRow;
+  protocol: string;
+  hash: string;
+  ops: DecodedOp[];
+  replace?: boolean;
+}
+
+function buildReparseItemStatements(
+  db: D1Database,
+  item: ReparseWrite,
+  existingOps?: Array<{ vout: number; payload_hex: string | null }>
+): D1PreparedStatement[] {
+  const { row, protocol, hash, ops, replace = false } = item;
+  const stmts: D1PreparedStatement[] = [
+    protocol === 'text'
+      ? db.prepare('UPDATE messages SET protocol = ?, content_hash = ? WHERE id = ?').bind(protocol, hash, row.id)
+      : db.prepare('UPDATE messages SET protocol = ?, content_hash = ?, category = NULL WHERE id = ?').bind(protocol, hash, row.id),
+  ];
+  let toInsert = ops.filter((op) => !COUNT_ONLY_PROTOCOLS.has(op.protocol));
+  if (replace) {
+    if (existingOps && existingOps.length === toInsert.length) {
+      toInsert = toInsert.map((op, i) => ({
+        ...op,
+        vout: existingOps[i].vout,
+        payload_hex: op.payload_hex || existingOps[i].payload_hex || '',
+      }));
+    }
+    stmts.push(db.prepare('DELETE FROM secondary_ops WHERE txid = ?').bind(row.txid));
+    stmts.push(db.prepare('DELETE FROM ops WHERE txid = ?').bind(row.txid));
+  }
+  const secondary = new Set<string>();
+  for (const op of toInsert) {
+    stmts.push(insertOpStatement(db, row.txid, op, row.ts));
+    if (op.protocol !== protocol && !secondary.has(op.protocol)) {
+      secondary.add(op.protocol);
+      stmts.push(insertSecondaryOpStatement(db, op.protocol, row.txid, row.ts));
+    }
+  }
+  return stmts;
+}
+
+/**
+ * Write many reparse results in chunked D1 batches instead of one network
+ * round-trip per row.
+ */
+export async function applyReparseBatch(db: D1Database, items: ReparseWrite[]): Promise<void> {
+  if (items.length === 0) return;
+  const oldByTxid = new Map<string, Array<{ vout: number; payload_hex: string | null }>>();
+  const replaceTxids = [...new Set(items.filter((x) => x.replace).map((x) => x.row.txid))];
+  for (let i = 0; i < replaceTxids.length; i += 90) {
+    const chunk = replaceTxids.slice(i, i + 90);
+    const { results } = await db
+      .prepare(
+        `SELECT txid, vout, payload_hex FROM ops
+          WHERE txid IN (${chunk.map(() => '?').join(',')})
+          ORDER BY vout ASC, id ASC`
+      )
+      .bind(...chunk)
+      .all<{ txid: string; vout: number; payload_hex: string | null }>();
+    for (const r of results) {
+      let list = oldByTxid.get(r.txid);
+      if (!list) {
+        list = [];
+        oldByTxid.set(r.txid, list);
+      }
+      list.push({ vout: Number(r.vout), payload_hex: r.payload_hex ?? null });
+    }
+  }
+  const stmts: D1PreparedStatement[] = [];
+  for (const item of items) {
+    stmts.push(...buildReparseItemStatements(db, item, oldByTxid.get(item.row.txid)));
+  }
+  for (let i = 0; i < stmts.length; i += 40) {
+    await db.batch(stmts.slice(i, i + 40));
+  }
 }
 
 /**
@@ -1155,25 +1591,7 @@ export async function applyReparse(
   ops: DecodedOp[],
   replace = false
 ): Promise<void> {
-  // A row that stops being text also stops being a human message: drop its label.
-  const stmts: D1PreparedStatement[] = [
-    protocol === 'text'
-      ? db.prepare('UPDATE messages SET protocol = ?, content_hash = ? WHERE id = ?').bind(protocol, hash, row.id)
-      : db.prepare('UPDATE messages SET protocol = ?, content_hash = ?, category = NULL WHERE id = ?').bind(protocol, hash, row.id),
-  ];
-  let toInsert = ops.filter((op) => !COUNT_ONLY_PROTOCOLS.has(op.protocol));
-  if (replace) {
-    const { results: old } = await db
-      .prepare('SELECT vout, payload_hex FROM ops WHERE txid = ? ORDER BY vout ASC, id ASC')
-      .bind(row.txid)
-      .all<{ vout: number; payload_hex: string | null }>();
-    if (old.length === toInsert.length) {
-      toInsert = toInsert.map((op, i) => ({ ...op, vout: old[i].vout, payload_hex: op.payload_hex || old[i].payload_hex || '' }));
-    }
-    stmts.push(db.prepare('DELETE FROM ops WHERE txid = ?').bind(row.txid));
-  }
-  for (const op of toInsert) stmts.push(insertOpStatement(db, row.txid, op, row.ts));
-  await db.batch(stmts);
+  await applyReparseBatch(db, [{ row, protocol, hash, ops, replace }]);
 }
 
 export interface TagGroup {
@@ -1183,11 +1601,31 @@ export interface TagGroup {
   n: number;
 }
 
+const RE_INSCRIPTION_TAG = /^(?=.*(?:\d|[A-Z].*[A-Z]))[A-Za-z0-9_$#-]{2,12}$/;
+
 /**
  * Dedupe groups of text rows whose content is one short token repeated at
  * least `min` times to the same address. Those are markers, not messages.
  */
 export async function listFrequentTokenGroups(db: D1Database, min: number, limit = 50): Promise<TagGroup[]> {
+  if (min >= 5) {
+    const fetchCap = Math.max(limit * 4, 200);
+    const { results } = await db
+      .prepare(
+        `SELECT address, content_hash, content, dup_count AS n
+           FROM messages INDEXED BY idx_messages_tag_candidates
+          WHERE protocol = 'text' AND is_dup = 0 AND dup_count >= 5 AND dup_count >= ?
+            AND content_hash IS NOT NULL AND txid NOT LIKE '0x%'
+            AND length(content) BETWEEN 2 AND 12 AND content NOT LIKE '% %' AND content NOT LIKE '%' || char(10) || '%'
+          ORDER BY dup_count DESC, id DESC LIMIT ?`
+      )
+      .bind(min, fetchCap)
+      .all<Record<string, unknown>>();
+    return results
+      .map((r) => ({ address: str(r, 'address'), content_hash: str(r, 'content_hash'), content: str(r, 'content'), n: num(r, 'n') }))
+      .filter((g) => RE_INSCRIPTION_TAG.test(g.content.trim()))
+      .slice(0, limit);
+  }
   const { results } = await db
     .prepare(
       `SELECT address, content_hash, MIN(content) AS content, COUNT(*) AS n FROM messages
@@ -1200,19 +1638,19 @@ export async function listFrequentTokenGroups(db: D1Database, min: number, limit
     .all<Record<string, unknown>>();
   return results
     .map((r) => ({ address: str(r, 'address'), content_hash: str(r, 'content_hash'), content: str(r, 'content'), n: num(r, 'n') }))
-    // Inscription-like only: a digit or at least two capitals. A repeated lowercase
-    // word ("hello", "thanks") is a popular message, not a marker; the fixed
-    // TAG_WORDS list covers the few lowercase markers we know.
-    .filter((g) => /^(?=.*(?:\d|[A-Z].*[A-Z]))[A-Za-z0-9_$#-]{2,12}$/.test(g.content.trim()));
+    .filter((g) => RE_INSCRIPTION_TAG.test(g.content.trim()));
 }
 
 /** Undo convertGroupToTag for one token: every `tag` row carrying it goes back to text (unlabelled). */
 export async function untag(db: D1Database, tag: string): Promise<number> {
   const res = await db.batch([
+    db
+      .prepare(`DELETE FROM secondary_ops WHERE protocol = 'tag' AND txid IN (SELECT txid FROM messages WHERE protocol = 'tag' AND trim(content) = ?)`)
+      .bind(tag),
     db.prepare(`UPDATE ops SET protocol = 'text', op = NULL WHERE protocol = 'tag' AND op = ?`).bind(tag),
     db.prepare(`UPDATE messages SET protocol = 'text' WHERE protocol = 'tag' AND trim(content) = ?`).bind(tag),
   ]);
-  return Number(res[1]?.meta?.changes ?? 0);
+  return Number(res[2]?.meta?.changes ?? 0);
 }
 
 /** Turn every row of a group into a `tag` protocol row (ops rewritten, labels cleared). */
@@ -1220,13 +1658,16 @@ export async function convertGroupToTag(db: D1Database, g: TagGroup): Promise<nu
   const tag = g.content.trim();
   const res = await db.batch([
     db
+      .prepare(`DELETE FROM secondary_ops WHERE txid IN (SELECT txid FROM messages WHERE address = ? AND content_hash = ? AND protocol = 'text')`)
+      .bind(g.address, g.content_hash),
+    db
       .prepare(`UPDATE ops SET protocol = 'tag', op = ?, tick = NULL, amount = NULL WHERE txid IN (SELECT txid FROM messages WHERE address = ? AND content_hash = ? AND protocol = 'text')`)
       .bind(tag, g.address, g.content_hash),
     db
       .prepare(`UPDATE messages SET protocol = 'tag', category = NULL WHERE address = ? AND content_hash = ? AND protocol = 'text'`)
       .bind(g.address, g.content_hash),
   ]);
-  return Number(res[1]?.meta?.changes ?? 0);
+  return Number(res[2]?.meta?.changes ?? 0);
 }
 
 // ---- per-txid detail backfill --------------------------------------------
@@ -1242,14 +1683,16 @@ export interface DetailRow {
  * endpoint has. Text rows first (they are what people read), newest first.
  */
 export async function listMessagesNeedingDetail(db: D1Database, limit: number): Promise<DetailRow[]> {
-  const base = `SELECT txid, address, content_hash FROM messages
-        WHERE detail_tries < 3 AND (sender IS NULL OR recipient IS NULL OR fee_sats IS NULL) AND txid NOT LIKE '0x%'`;
+  const missing = `detail_tries < 3 AND (sender IS NULL OR recipient IS NULL OR fee_sats IS NULL) AND txid NOT LIKE '0x%'`;
   const rows: DetailRow[] = [];
-  // Two bounded passes so each walks the partial index in id order instead of sorting the backlog.
-  for (const cond of ["AND protocol = 'text'", "AND (protocol IS NULL OR protocol != 'text')"]) {
+  const passes = [
+    `SELECT txid, address, content_hash FROM messages INDEXED BY idx_messages_detail_text WHERE protocol = 'text' AND ${missing} ORDER BY id DESC LIMIT ?`,
+    `SELECT txid, address, content_hash FROM messages INDEXED BY idx_messages_detail WHERE ${missing} AND (protocol IS NULL OR protocol != 'text') ORDER BY id DESC LIMIT ?`,
+  ];
+  for (const sql of passes) {
     if (rows.length >= limit) break;
     const { results } = await db
-      .prepare(`${base} ${cond} ORDER BY id DESC LIMIT ?`)
+      .prepare(sql)
       .bind(limit - rows.length)
       .all<Record<string, unknown>>();
     for (const r of results) rows.push({ txid: str(r, 'txid'), address: str(r, 'address'), content_hash: nullableStr(r, 'content_hash') });
@@ -1280,11 +1723,12 @@ export async function applyDetail(db: D1Database, txid: string, d: TxDetail): Pr
                 block_height = COALESCE(block_height, ?),
                 ts = COALESCE(block_time, ?, ts),
                 is_mempool = CASE WHEN COALESCE(block_time, ?) IS NOT NULL THEN 0 ELSE is_mempool END,
-                detail_tries = detail_tries + 1
+                detail_tries = 3
           WHERE txid = ?`
       )
       .bind(d.sender, d.recipient, d.fee_sats, d.fee_rate, d.block_time, d.block_height, d.block_time, d.block_time, txid),
     db.prepare('UPDATE ops SET ts = (SELECT ts FROM messages WHERE txid = ?) WHERE txid = ?').bind(txid, txid),
+    db.prepare('UPDATE secondary_ops SET ts = (SELECT ts FROM messages WHERE txid = ?) WHERE txid = ?').bind(txid, txid),
     db
       .prepare(
         `UPDATE messages
@@ -1383,7 +1827,7 @@ export async function maxMessageId(db: D1Database): Promise<number> {
 export async function listIndexNowCandidates(db: D1Database, afterId: number, limit: number): Promise<Array<{ id: number; txid: string; monitored_address: string | null }>> {
   const { results } = await db
     .prepare(
-      `SELECT id, txid, monitored_address FROM messages
+      `SELECT id, txid, monitored_address FROM messages INDEXED BY idx_messages_indexnow
         WHERE indexnow_pushed_at IS NULL AND protocol = 'text' AND is_dup = 0 AND id > ?
         ORDER BY id ASC LIMIT ?`
     )
@@ -1532,16 +1976,26 @@ export interface TextRow {
  * because the cron treats them as text until reparseLegacy runs.
  */
 export async function listTextRows(db: D1Database, after: number, limit: number): Promise<TextRow[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT id, txid, address, content, category, content_hash, ts FROM messages
-        WHERE id > ? AND (protocol = 'text' OR protocol IS NULL) AND is_dup = 0
-          AND content IS NOT NULL AND length(trim(content)) > 0
-        ORDER BY id ASC LIMIT ?`
-    )
-    .bind(after, limit)
-    .all<Record<string, unknown>>();
-  return results.map((r) => ({
+  const [textRes, nullRes] = await db.batch<Record<string, unknown>>([
+    db
+      .prepare(
+        `SELECT id, txid, address, content, category, content_hash, ts FROM messages INDEXED BY idx_messages_text_id
+          WHERE protocol = 'text' AND id > ? AND is_dup = 0
+            AND content IS NOT NULL AND length(trim(content)) > 0
+          ORDER BY id ASC LIMIT ?`
+      )
+      .bind(after, limit),
+    db
+      .prepare(
+        `SELECT id, txid, address, content, category, content_hash, ts FROM messages INDEXED BY idx_messages_reparse
+          WHERE protocol IS NULL AND id > ? AND is_dup = 0
+            AND content IS NOT NULL AND length(trim(content)) > 0
+          ORDER BY id ASC LIMIT ?`
+      )
+      .bind(after, limit),
+  ]);
+  const merged = [...textRes.results, ...nullRes.results].sort((a, b) => num(a, 'id') - num(b, 'id')).slice(0, limit);
+  return merged.map((r) => ({
     id: num(r, 'id'),
     txid: str(r, 'txid'),
     address: str(r, 'address'),
@@ -1878,7 +2332,8 @@ export function confirmTxidsStatements(
             WHERE txid IN (${marks}) AND (is_mempool = 1 OR block_height IS NULL OR block_time IS NULL)`
         )
         .bind(blockTime, blockHeight, blockTime, ...chunk),
-      db.prepare(`UPDATE ops SET ts = ? WHERE txid IN (${marks}) AND ts != ?`).bind(blockTime, ...chunk, blockTime)
+      db.prepare(`UPDATE ops SET ts = ? WHERE txid IN (${marks}) AND ts != ?`).bind(blockTime, ...chunk, blockTime),
+      db.prepare(`UPDATE secondary_ops SET ts = ? WHERE txid IN (${marks}) AND ts != ?`).bind(blockTime, ...chunk, blockTime)
     );
   }
   return stmts;
@@ -1934,6 +2389,9 @@ export async function rollbackFrom(db: D1Database, forkHeight: number): Promise<
       .bind(forkHeight),
     db
       .prepare('UPDATE ops SET ts = (SELECT ts FROM messages m WHERE m.txid = ops.txid) WHERE txid IN (SELECT txid FROM messages WHERE block_height IS NULL AND is_mempool = 1)')
+      .bind(),
+    db
+      .prepare('UPDATE secondary_ops SET ts = (SELECT ts FROM messages m WHERE m.txid = secondary_ops.txid) WHERE txid IN (SELECT txid FROM messages WHERE block_height IS NULL AND is_mempool = 1)')
       .bind(),
     db.prepare('DELETE FROM blocks WHERE height >= ?').bind(forkHeight),
   ]);

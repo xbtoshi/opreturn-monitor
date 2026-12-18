@@ -634,6 +634,9 @@ app.post('/api/admin/ai-test', adminGuard, async (c) => {
 app.post('/api/admin/reparse', adminGuard, async (c) => {
   // ?scope=text re-runs the detectors over rows already filed as text
   // (keyset: pass back next_after until it is null).
+  if (c.req.query('scope') === 'rollup') {
+    return c.json({ ok: true, refreshed: await db.refreshStatsRollupIfStale(c.env.DB, Date.now(), true) });
+  }
   if (c.req.query('scope') === 'untag') {
     const tag = (c.req.query('tag') || '').trim();
     if (!tag) return jsonError('tag required', 400);

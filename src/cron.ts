@@ -101,53 +101,72 @@ export async function runCron(env: Env): Promise<RunSummary> {
   for (let i = 0; i < addresses.length; i += POLL_CONCURRENCY) {
     const group = addresses.slice(i, i + POLL_CONCURRENCY);
     const fetched = await Promise.all(group.map((a) => fetchAddressTxs(hosts, a.address)));
+    const groupTxids: string[] = [];
+    for (const f of fetched) for (const tx of f.txs) groupTxids.push(tx.txid);
+    const existing = groupTxids.length ? await db.pollStatusForTxids(env.DB, groupTxids) : new Map<string, db.PollTxStatus>();
+
     for (let k = 0; k < group.length; k++) {
-    const addr = group[k];
-    const { txs, ok, complete } = fetched[k];
-    if (!ok) failedFetches++;
-    scannedTxs += txs.length;
+      const addr = group[k];
+      const { txs, ok, complete } = fetched[k];
+      if (!ok) failedFetches++;
+      scannedTxs += txs.length;
 
-    const seenTxids = new Set<string>();
-    const liveMempoolTxids: string[] = [];
-    for (const tx of txs) {
-      if (seenTxids.has(tx.txid)) continue;
-      seenTxids.add(tx.txid);
+      const seenTxids = new Set<string>();
+      const liveMempoolTxids: string[] = [];
+      for (const tx of txs) {
+        if (seenTxids.has(tx.txid)) continue;
+        seenTxids.add(tx.txid);
 
-      const isMempool = Boolean(tx.status && tx.status.confirmed === false);
-      if (isMempool) liveMempoolTxids.push(tx.txid);
+        const isMempool = Boolean(tx.status && tx.status.confirmed === false);
+        if (isMempool) liveMempoolTxids.push(tx.txid);
 
-      const decoded = decodeTx((tx.vout ?? []).map((o) => ({ ...o, scriptpubkey: o.scriptpubkey ?? '' })));
-      if (decoded.ops.length === 0 || !isStorableProtocol(decoded.protocol)) {
-        skipped++;
-        continue;
+        const decoded = decodeTx((tx.vout ?? []).map((o) => ({ ...o, scriptpubkey: o.scriptpubkey ?? '' })));
+        if (decoded.ops.length === 0 || !isStorableProtocol(decoded.protocol)) {
+          skipped++;
+          continue;
+        }
+
+        const { feeSats, feeRate } = feeFromTx(tx);
+        const sender = senderFromTx(tx);
+        const prev = existing.get(tx.txid);
+        // Skip D1 writes completely when the stored row is already confirmed, attributed, and has all known fields.
+        if (
+          prev &&
+          (isMempool || (prev.is_mempool === 0 && prev.block_height != null)) &&
+          prev.monitored_address != null &&
+          (prev.sender != null || sender == null) &&
+          (prev.recipient != null || decoded.recipient == null) &&
+          (prev.fee_sats != null || feeSats == null)
+        ) {
+          skipped++;
+          continue;
+        }
+
+        const blockTime = blockTimeFromTx(tx);
+        const isNew = await db.insertMessage(env.DB, {
+          txid: tx.txid,
+          address: addr.address,
+          content: decoded.content,
+          raw_hex: tx.hex ?? null,
+          is_mempool: isMempool,
+          fee_sats: feeSats,
+          fee_rate: feeRate,
+          block_time: blockTime,
+          block_height: blockHeightFromTx(tx),
+          sender,
+          protocol: decoded.protocol,
+          recipient: decoded.recipient,
+          monitored_address: addr.address,
+          content_hash: db.contentHash(decoded.content, decoded.ops[0]?.payload_hex),
+          ops: decoded.ops,
+        });
+        if (isNew) inserted++;
+        else skipped++;
       }
 
-      const { feeSats, feeRate } = feeFromTx(tx);
-      const blockTime = blockTimeFromTx(tx);
-      const isNew = await db.insertMessage(env.DB, {
-        txid: tx.txid,
-        address: addr.address,
-        content: decoded.content,
-        raw_hex: tx.hex ?? null,
-        is_mempool: isMempool,
-        fee_sats: feeSats,
-        fee_rate: feeRate,
-        block_time: blockTime,
-        block_height: blockHeightFromTx(tx),
-        sender: senderFromTx(tx),
-        protocol: decoded.protocol,
-        recipient: decoded.recipient,
-        monitored_address: addr.address,
-        content_hash: db.contentHash(decoded.content, decoded.ops[0]?.payload_hex),
-        ops: decoded.ops,
-      });
-      if (isNew) inserted++;
-      else skipped++;
-    }
-
-    // Drop unconfirmed rows that vanished from the mempool (RBF/eviction),
-    // but only when this poll got a trustworthy mempool snapshot.
-    if (complete) await db.deleteStaleMempool(env.DB, addr.address, liveMempoolTxids);
+      // Drop unconfirmed rows that vanished from the mempool (RBF/eviction),
+      // but only when this poll got a trustworthy mempool snapshot.
+      if (complete) await db.deleteStaleMempool(env.DB, addr.address, liveMempoolTxids);
     }
 
     // Be gentle with public API rate limits.
@@ -159,14 +178,16 @@ export async function runCron(env: Env): Promise<RunSummary> {
   const { evm, watch } = await ethSide;
   lap('eth_wait');
   const reparsed = await reparseLegacy(env.DB, REPARSE_PER_RUN);
-  // The tag sweep is a GROUP BY over all text rows; four times an hour is plenty.
-  if (new Date().getMinutes() % 15 < 3) await sweepTags(env.DB);
+  // Anchor to `started` (not post-poll wall time) so ~3 min poll drift never shifts :00/:15 past the 3-minute window.
+  if (new Date(started).getMinutes() % 15 < 3) {
+    await sweepTags(env.DB).catch((e) => console.error('sweepTags:', String(e).slice(0, 200)));
+  }
   lap('reparse');
   await db.reconcileMonitored(env.DB);
   lap('reconcile');
   const detailsFilled = await backfillDetails(env.DB, hosts, DETAIL_PER_RUN);
   lap('details');
-  const classified = await classifyNewMessages(env.DB, env, aiMax);
+  const classified = await classifyNewMessages(env.DB, env, aiMax, true);
   lap('classify');
   // Announce new message pages to the IndexNow hub; failures are recorded and retried next run.
   const indexnow = await pushIndexNow(env, env.DB).catch((e) => ({ attempted: 0, queued: 0, error: String(e).slice(0, 120) }));
@@ -206,14 +227,17 @@ export async function runCron(env: Env): Promise<RunSummary> {
  */
 export async function reparseLegacy(d1: D1Database, limit: number): Promise<number> {
   const rows = await db.listMessagesNeedingReparse(d1, limit);
+  if (rows.length === 0) return 0;
+  const writes: db.ReparseWrite[] = [];
   const groups: db.GroupKey[] = [];
   for (const row of rows) {
     const content = row.content ?? '';
     const { ops, protocol } = content.trim() ? reparseContent(content) : { ops: [], protocol: 'binary' };
     const hash = db.contentHash(content, null);
-    await db.applyReparse(d1, row, protocol, hash, ops);
+    writes.push({ row, protocol, hash, ops });
     groups.push({ address: row.address, content_hash: hash });
   }
+  await db.applyReparseBatch(d1, writes);
   await db.recomputeGroups(d1, groups);
   return rows.length;
 }
@@ -235,6 +259,7 @@ export async function sweepTags(d1: D1Database, min = TAG_MIN_REPEATS): Promise<
     console.log('tag sweep:', JSON.stringify({ tag: g.content.trim(), address: g.address, rows: n }));
     rows += n;
   }
+  if (rows > 0) await db.invalidateAggregate(d1, 'categories');
   return { groups: groups.length, rows };
 }
 
@@ -283,7 +308,16 @@ export async function backfillDetails(d1: D1Database, hosts: string[], limit: nu
   return filled;
 }
 
-async function classifyNewMessages(d1: D1Database, env: Env, max: number): Promise<number> {
+/** Cooldown after a 401/402/403 AI billing/auth failure so cron stops hammering a dead key every 3 minutes. */
+const AI_AUTH_BACKOFF_MS = 60 * 60 * 1000;
+
+async function classifyNewMessages(d1: D1Database, env: Env, max: number, honorBackoff = false): Promise<number> {
+  if (honorBackoff) {
+    const state = await db.getIngestState(d1);
+    const until = Number(state.ai_backoff_until || 0);
+    if (until > Date.now()) return 0;
+  }
+
   const pending = await db.getUnclassifiedMessages(d1, max);
   if (pending.length === 0) return 0;
 
@@ -293,16 +327,23 @@ async function classifyNewMessages(d1: D1Database, env: Env, max: number): Promi
   );
 
   const assignments = Object.entries(result.categories).map(([id, category]) => ({ id: Number(id), category }));
-  if (assignments.length) await db.setCategories(d1, assignments);
+  if (assignments.length) {
+    await db.setCategories(d1, assignments);
+    await db.invalidateAggregate(d1, 'categories');
+  }
 
   // Leave a trace either way: the classifier was silently dead for three
   // weeks once because every failure collapsed into "0 classified".
   const now = new Date().toISOString();
   if (result.error) {
     console.error('classify:', result.error);
-    await db.setIngestState(d1, { ai_last_error: result.error.slice(0, 300), ai_last_error_at: now });
+    const updates: Record<string, string | number> = { ai_last_error: result.error.slice(0, 300), ai_last_error_at: now };
+    if (/\b(401|402|403)\b/.test(result.error)) {
+      updates.ai_backoff_until = Date.now() + AI_AUTH_BACKOFF_MS;
+    }
+    await db.setIngestState(d1, updates);
   }
-  if (assignments.length) await db.setIngestState(d1, { ai_last_ok: now });
+  if (assignments.length) await db.setIngestState(d1, { ai_last_ok: now, ai_backoff_until: 0 });
 
   return assignments.length;
 }
@@ -318,6 +359,7 @@ export async function reparseTextRows(
   limit: number
 ): Promise<{ scanned: number; changed: number; next_after: number | null }> {
   const rows = await db.listTextRowsForReparse(d1, after, limit);
+  const writes: db.ReparseWrite[] = [];
   const groups: db.GroupKey[] = [];
   let changed = 0;
   for (const row of rows) {
@@ -327,19 +369,27 @@ export async function reparseTextRows(
     // always get written so they stop counting as text by default.
     if (protocol === 'text' && row.protocol === 'text') continue;
     const hash = db.contentHash(content, null);
-    await db.applyReparse(d1, row, protocol, hash, ops, row.protocol != null);
+    writes.push({ row, protocol, hash, ops, replace: row.protocol != null });
     groups.push({ address: row.address, content_hash: hash });
     changed++;
   }
-  await db.recomputeGroups(d1, groups);
-  return { scanned: rows.length, changed, next_after: rows.length < limit ? null : rows[rows.length - 1].id };
+  if (writes.length > 0) {
+    await db.applyReparseBatch(d1, writes);
+    await db.recomputeGroups(d1, groups);
+    await db.invalidateAggregate(d1, 'categories');
+  }
+  const next_after = rows.length < limit ? null : rows[rows.length - 1].id;
+  if (next_after === null) {
+    await db.refreshStatsRollupIfStale(d1, Date.now(), true).catch(() => false);
+  }
+  return { scanned: rows.length, changed, next_after };
 }
 
 /** Classify every unclassified message, in batches, until none remain. */
 export async function classifyAll(env: Env): Promise<number> {
   let total = 0;
   for (;;) {
-    const n = await classifyNewMessages(env.DB, env, 200);
+    const n = await classifyNewMessages(env.DB, env, 200, false);
     if (n === 0) break;
     total += n;
   }
@@ -349,5 +399,5 @@ export async function classifyAll(env: Env): Promise<number> {
 /** Classify at most `max` unclassified messages (single pass, for admin
  *  endpoint so a request finishes within Worker wall-clock limits). */
 export async function classifyOnePass(env: Env, max: number): Promise<number> {
-  return classifyNewMessages(env.DB, env, max);
+  return classifyNewMessages(env.DB, env, max, false);
 }

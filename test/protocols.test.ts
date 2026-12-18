@@ -276,3 +276,128 @@ describe('classification gating', () => {
     expect(isClassifiable('ico-20')).toBe(false);
   });
 });
+
+describe('expanded mainnet protocol recognition', () => {
+  it('decodes THORChain Base58/Solana OUT memos, limit swaps, short orders, bare vault ops, and strips wallet addresses from tickers', () => {
+    expect(detectFromText('OUT:5xJ8R9zL4mK2vP7nQ3wT6yB1cF8dH2jM9sV4kX7pA3nL^')).toMatchObject({
+      protocol: 'thorchain',
+      op: 'OUT',
+      tick: null,
+    });
+    expect(detectFromText('REFUND:D0236DF41A9C7019951D8B2B8928EAC2530361BA08AF67DF362FC467D81C331A:rp')).toMatchObject({
+      protocol: 'thorchain',
+      op: 'REFUND',
+      tick: null,
+    });
+    expect(detectFromText('=<:ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48:0x0EACE3577f013699322972Eda811AC781BC0DB84:100000000')).toMatchObject({
+      protocol: 'thorchain',
+      op: '=<',
+      tick: 'ETH.USDC-0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48',
+    });
+    expect(detectFromText('m=<:20000000BTC.BTC:bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh:15000000')).toMatchObject({
+      protocol: 'thorchain',
+      op: 'M=<',
+      tick: 'BTC.BTC',
+    });
+    expect(detectFromText('o:ETH.ETH:0x0EACE3577f013699322972Eda811AC781BC0DB84:50000000')).toMatchObject({
+      protocol: 'thorchain',
+      op: 'O',
+      tick: 'ETH.ETH',
+    });
+    expect(detectFromText('tcy:thor1xy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh')).toMatchObject({
+      protocol: 'thorchain',
+      op: 'TCY',
+      tick: null,
+    });
+    expect(detectFromText('consolidate')).toMatchObject({ protocol: 'thorchain', op: 'CONSOLIDATE', tick: null });
+    expect(detectFromText('NOOP')).toMatchObject({ protocol: 'thorchain', op: 'NOOP', tick: null });
+
+    // Wallet addresses in TRADE+/BOND/SECURE+ must never pollute tick_stats
+    expect(detectFromText('TRADE+:thor1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq56789a')?.tick).toBeNull();
+    expect(detectFromText('BOND:thor1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq56789a')?.tick).toBeNull();
+    expect(detectFromText('SECURE+:thor1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq56789a')?.tick).toBeNull();
+  });
+
+  it('decodes binary magic headers: Counterparty, OpenTimestamps, Proof of Existence, Open Assets, Rift', () => {
+    const cntr = new Uint8Array([...new TextEncoder().encode('CNTRPRTY'), 0x00, 0x01, 0x80, 0xff]);
+    expect(decodeScript(opReturn(cntr))).toMatchObject({ protocol: 'counterparty' });
+
+    const ots = new Uint8Array([0x01, 0x09, 0xf9, 0x11, 0x02, ...new Array(32).fill(0xab)]);
+    expect(decodeScript(opReturn(ots))).toMatchObject({ protocol: 'opentimestamps', op: 'attest' });
+
+    const doc = new Uint8Array([...new TextEncoder().encode('DOCPROOF'), ...new Array(32).fill(0xcd)]);
+    expect(decodeScript(opReturn(doc))).toMatchObject({
+      protocol: 'docproof',
+      op: 'sha256',
+      text: 'Proof of Existence · ' + 'cd'.repeat(32),
+    });
+
+    const oa = new Uint8Array([0x4f, 0x41, 0x01, 0x00, 0x01, 0x64]);
+    expect(decodeScript(opReturn(oa))).toMatchObject({ protocol: 'openassets' });
+
+    const rift = new Uint8Array([...new TextEncoder().encode('rift'), 0x00, 0x01, 0x02, 0xff, 0x80, 0x11, 0x22, 0x33]);
+    expect(decodeScript(opReturn(rift))).toMatchObject({ protocol: 'rift' });
+  });
+
+  it('decodes JSON tuples, "protocol" keys, smart-quote/truncated token JSON, and RSP registry JSON', () => {
+    expect(detectFromText('["pumpologia","mint","PUMP",1000]')).toMatchObject({
+      protocol: 'pumpologia',
+      op: 'mint',
+      tick: 'PUMP',
+      amount: '1000',
+    });
+    expect(detectFromText('{"protocol":"CLEAN-20","op":"mint","tick":"CLN","amt":"500"}')).toMatchObject({
+      protocol: 'clean-20',
+      op: 'mint',
+      tick: 'CLN',
+      amount: '500',
+    });
+    expect(detectFromText('{“p”：“lucky-20”，“op”：“mint”，“tick”：“LUCK”，“amt”：“1000”')).toMatchObject({
+      protocol: 'lucky-20',
+      op: 'mint',
+      tick: 'LUCK',
+      amount: '1000',
+    });
+    expect(detectFromText('{"_id":"RSP13667","strain":"OG","sha256_vcf":"' + 'a'.repeat(64) + '"}')).toMatchObject({
+      protocol: 'rsp',
+      op: 'register',
+      tick: 'RSP13667',
+    });
+  });
+
+  it('decodes SODA batch ranges & groups and newly catalogued structured prefix/tag/address protocols', () => {
+    expect(detectFromText('SODA #9977 - #9988: Drawn Sep 14, 2026')).toMatchObject({ protocol: 'soda', op: 'draw' });
+    expect(detectFromText('SODA #8470 - Correction: Drawn Jun 4, 2026')).toMatchObject({ protocol: 'soda', op: 'draw' });
+    expect(detectFromText('SODA group: genesis-draws-2026')).toMatchObject({ protocol: 'soda', op: 'group' });
+    expect(detectFromText('SODA #1 - Drawn by me yesterday')).toBeNull();
+
+    expect(detectFromText('SYMB:BTC-USD.2026')).toMatchObject({ protocol: 'symb' });
+    expect(detectFromText('POND|1|C|FROGS|99')).toMatchObject({ protocol: 'pond', op: 'c', tick: 'FROGS' });
+    expect(detectFromText('YUNA-CLAIM:' + 'b'.repeat(64))).toMatchObject({ protocol: 'yuna', op: 'claim' });
+    expect(detectFromText('did:cid:bagaaierax7k3z2q')).toMatchObject({ protocol: 'did', op: 'cid' });
+    expect(detectFromText('c'.repeat(64) + '-timeseal.net')).toMatchObject({ protocol: 'timeseal' });
+    expect(detectFromText('PQRGB:mint:asset1')).toMatchObject({ protocol: 'pqrgb', op: 'mint' });
+    expect(detectFromText('rgb:utxob1234567890abcdefghij')).toMatchObject({ protocol: 'rgb' });
+    expect(detectFromText('CLEAVE:split:01')).toMatchObject({ protocol: 'cleave', op: 'split' });
+    expect(detectFromText('aibtc@v1:0x0EACE3577f013699322972Eda811AC781BC0DB84:hello')).toMatchObject({ protocol: 'aibtc' });
+    expect(detectFromText('bmm sha256 ' + 'd'.repeat(64))).toMatchObject({ protocol: 'bmm', op: 'sha256' });
+    expect(detectFromText('KNOCK|KNOCK|GSMG|KEYLESS|123')).toMatchObject({ protocol: 'keyless', op: 'knock' });
+    expect(detectFromText('bttypay:' + 'e'.repeat(32))).toMatchObject({ protocol: 'bttypay' });
+    expect(detectFromText('QH1:SEAL:commit=1234abcdef')).toMatchObject({ protocol: 'qh1', op: 'seal' });
+    expect(detectFromText('AEDE:anchor:v1:' + 'f'.repeat(64))).toMatchObject({ protocol: 'aede', op: 'anchor' });
+    expect(detectFromText('AIN1|MINT|AINT|500|bc1qxyz')).toMatchObject({ protocol: 'ain', op: 'mint', tick: 'AINT', amount: '500' });
+    expect(detectFromText('ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi')).toMatchObject({ protocol: 'ipfs' });
+    expect(detectFromText('LONBL')).toMatchObject({ protocol: 'tag', op: 'LONBL' });
+    expect(detectFromText('BitcoinCatcher')).toMatchObject({ protocol: 'tag', op: 'BitcoinCatcher' });
+    expect(detectFromText('0xdeadbeef01020304')).toMatchObject({ protocol: 'hash' });
+    expect(detectFromText('p:' + 'a1'.repeat(16))).toMatchObject({ protocol: 'hash' });
+    expect(detectFromText('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa')).toMatchObject({ protocol: 'btc-address', op: 'address' });
+    expect(detectFromText('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4')).toMatchObject({ protocol: 'btc-address', op: 'address' });
+  });
+
+  it('rejects UTF-8 replacement noise as binary while keeping mangled apostrophes and 80-byte trailing cuts readable', () => {
+    expect(detectFromText('abc\ufffd\ufffddef\ufffd123')).toMatchObject({ protocol: 'binary' });
+    expect(detectFromText("It\u0019s still a permanent human message on Bitcoin")).toBeNull();
+    expect(detectFromText('A genuine 80-byte human message cut right inside a multi-byte emoji at the end \ufffd')).toBeNull();
+  });
+});

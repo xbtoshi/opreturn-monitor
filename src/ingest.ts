@@ -135,6 +135,7 @@ export async function ingestBlocks(env: Env, hosts: string[], startedMs: number)
 
   const withinBudget = () => Date.now() - startedMs < cfg.budgetMs;
   let done = 0;
+  const monitored = new Set((await db.listAddresses(env.DB)).map((a) => a.address));
 
   try {
     if (cfg.forward && !state.halt_reason) {
@@ -146,7 +147,7 @@ export async function ingestBlocks(env: Env, hosts: string[], startedMs: number)
         await db.setIngestState(env.DB, { next_height: next, last_error: `reorg: rolled back to ${fork}` });
       }
       while (next <= tip && done < cfg.maxBlocks && withinBudget()) {
-        await ingestOne(env, hosts, next, { next_height: next + 1 });
+        await ingestOne(env, hosts, next, { next_height: next + 1 }, monitored);
         next++;
         done++;
       }
@@ -154,7 +155,7 @@ export async function ingestBlocks(env: Env, hosts: string[], startedMs: number)
 
     if (cfg.backfill && next > tip) {
       while (backfill >= floor && backfill > 0 && done < cfg.maxBlocks && withinBudget()) {
-        await ingestOne(env, hosts, backfill, { backfill_height: backfill - 1 });
+        await ingestOne(env, hosts, backfill, { backfill_height: backfill - 1 }, monitored);
         backfill--;
         done++;
       }
@@ -205,7 +206,8 @@ export async function ingestOne(
   env: Env,
   hosts: string[],
   height: number,
-  cursorUpdate: Record<string, string | number>
+  cursorUpdate: Record<string, string | number>,
+  monitoredSet?: Set<string>
 ): Promise<Census> {
   const hash = await fetchBlockHashAt(hosts, height);
   if (!hash) throw new Error(`no hash for height ${height}`);
@@ -224,7 +226,7 @@ export async function ingestOne(
   const block = parseRawBlock(raw);
   if (block.txCount !== header.tx_count) throw new Error(`tx count mismatch at ${height}`);
 
-  const monitored = new Set((await db.listAddresses(env.DB)).map((a) => a.address));
+  const monitored = monitoredSet ?? new Set((await db.listAddresses(env.DB)).map((a) => a.address));
   const census: Census = { opreturn: 0, runes: 0, binary: 0, stored: 0 };
   const rows: db.NewMessage[] = [];
   const txids: string[] = [];
