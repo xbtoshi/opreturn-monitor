@@ -10,7 +10,12 @@ export interface RawTx {
     scriptpubkey_address?: string;
     value?: number;
   }>;
-  vin?: Array<{ prevout?: { scriptpubkey_address?: string } | null }>;
+  vin?: Array<{
+    txid?: string;
+    vout?: number;
+    is_coinbase?: boolean;
+    prevout?: { scriptpubkey_address?: string } | null;
+  }>;
   fee?: number;
   weight?: number;
 }
@@ -59,6 +64,21 @@ export function blockHeightFromTx(tx: RawTx): number | null {
 export function senderFromTx(tx: RawTx): string | null {
   const a = tx.vin?.[0]?.prevout?.scriptpubkey_address;
   return typeof a === 'string' && a.length > 0 ? a : null;
+}
+
+/**
+ * Outpoint spent by vin[0] (display-order 64-hex txid + output index), used for
+ * OAP UTXO baton spend continuity (vin[0] -> prev_anchor:vout[1]).
+ */
+export function vin0OutpointFromTx(tx: RawTx): { prevTxid: string | null; prevVout: number | null } {
+  const v0 = tx.vin?.[0];
+  if (!v0 || v0.is_coinbase) return { prevTxid: null, prevVout: null };
+  const prevTxid = typeof v0.txid === 'string' && /^[0-9a-fA-F]{64}$/.test(v0.txid) ? v0.txid.toLowerCase() : null;
+  const prevVout =
+    prevTxid != null && typeof v0.vout === 'number' && Number.isInteger(v0.vout) && v0.vout >= 0 && v0.vout !== 0xffffffff
+      ? v0.vout
+      : null;
+  return { prevTxid: prevVout != null ? prevTxid : null, prevVout };
 }
 
 /** Total fee (sats) + fee rate (sat/vB) from a mempool.space tx payload. */

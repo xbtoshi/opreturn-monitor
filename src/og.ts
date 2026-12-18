@@ -1,5 +1,6 @@
 import { Resvg } from '@cf-wasm/resvg';
 import { FONT_BASE64 } from './font';
+import { protocolLabel } from './protocols';
 import type { CollectionWithStats, Message } from './types';
 
 // ---------------------------------------------------------------------------
@@ -24,6 +25,7 @@ const FAINT = '#5b5849';
 const SIG = '#d9481f';
 const GREEN = '#5b7a4a';
 const AMBER = '#b5851f';
+const TOK = '#0f766e';
 const ML = 64;
 const MR = 64;
 const RX = CARD_W - MR;
@@ -239,9 +241,12 @@ function chip(x: number, y: number, text: string, color: string): { svg: string;
 export function messageCardSvg(msg: Message, colName: string): string {
   let svg = svgHeader() + paperDefs() + paper() + headerBar() + footerRule();
 
-  const cat = (msg.category || 'Unclassified').toUpperCase();
-  const hostile = HOSTILE.has(msg.category || '');
-  const c = chip(110, 116, cat, hostile ? SIG : INK);
+  const isProto = Boolean(msg.protocol && msg.protocol !== 'text');
+  const cat = isProto
+    ? protocolLabel(msg.protocol as string).toUpperCase()
+    : (msg.category || 'Unclassified').toUpperCase();
+  const hostile = !isProto && HOSTILE.has(msg.category || '');
+  const c = chip(110, 116, cat, isProto ? TOK : hostile ? SIG : INK);
   svg += c.svg;
 
   const mem = !!msg.is_mempool;
@@ -253,9 +258,16 @@ export function messageCardSvg(msg: Message, colName: string): string {
 
   const q = fit(oneLine(msg.content || ''), { start: 46, min: 24, lf: 1.34, maxLines: 6, width: RX - 118, height: 322 });
   const b = centeredBlock(q.lines, q.font, q.lh, 118, 178, 512, INK, 500);
-  svg += `<rect x="${ML}" y="${b.top.toFixed(0)}" width="5" height="${b.blockH.toFixed(0)}" fill="${SIG}"/>` + b.svg;
+  svg += `<rect x="${ML}" y="${b.top.toFixed(0)}" width="5" height="${b.blockH.toFixed(0)}" fill="${isProto ? TOK : SIG}"/>` + b.svg;
 
-  svg += footerText(colName || 'UNTRACKED ADDRESS', midEllipsis(msg.address, 42), SIG);
+  const footLabel =
+    colName ||
+    (msg.protocol === 'oap'
+      ? 'BITCOIN OP_RETURN ANCHOR'
+      : isProto
+        ? 'ON-CHAIN PROTOCOL RECORD'
+        : 'UNTRACKED ADDRESS');
+  svg += footerText(footLabel, midEllipsis(msg.address, 42), isProto && !colName ? TOK : SIG);
 
   const likes = String(msg.likes || 0);
   const lw = tw(likes, 24);

@@ -5,11 +5,19 @@ import type {
   CollectionWithStats,
   Message,
   MessageOp,
+  OapBatonNeighbor,
+  OapBatonSummary,
   ProtocolStat,
   TickStat,
 } from './types';
-import { COUNT_ONLY_PROTOCOLS, type DecodedOp } from './protocols';
-import { sha256 } from './address';
+import { COUNT_ONLY_PROTOCOLS, hexToBytes, type DecodedOp } from './protocols';
+import { scriptToAddress, sha256 } from './address';
+import {
+  decodeOapOpReturn,
+  isSpendableOapBatonOutput,
+  OAP_MIN_BATON_SATS,
+  OapLineageTracker,
+} from './oap';
 
 function num(row: Record<string, unknown>, key: string): number {
   const v = row[key];
@@ -45,6 +53,22 @@ export function contentHash(content: string | null, payloadHex?: string | null):
   let hex = '';
   for (let i = 0; i < 16; i++) hex += digest[i].toString(16).padStart(2, '0');
   return hex;
+}
+
+/**
+ * Collapse-group key for a stored transaction.
+ * OAP anchors represent distinct UTXO baton outpoints; never collapse two OAP
+ * transactions into one dedupe group or a later copycat replay without the
+ * vout[1] baton could supersede the genuine anchor as representative.
+ */
+export function messageContentHash(
+  protocol: string | null | undefined,
+  txid: string,
+  content: string | null,
+  payloadHex?: string | null
+): string {
+  if (protocol === 'oap') return contentHash(`oap:${txid.toLowerCase()}`);
+  return contentHash(content, payloadHex);
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,6 +1101,9 @@ export async function getMessage(db: D1Database, id: number): Promise<Message | 
   if (!row) return null;
   const msg = mapMessage(row);
   msg.ops = await listOps(db, msg.txid);
+  if (msg.protocol === 'oap' || msg.ops.some((o) => o.protocol === 'oap')) {
+    msg.oap_baton = await getOapBatonSummary(db, msg);
+  }
   return msg;
 }
 
@@ -1085,6 +1112,9 @@ export async function getMessageByTxid(db: D1Database, txid: string): Promise<Me
   if (!row) return null;
   const msg = mapMessage(row);
   msg.ops = await listOps(db, msg.txid);
+  if (msg.protocol === 'oap' || msg.ops.some((o) => o.protocol === 'oap')) {
+    msg.oap_baton = await getOapBatonSummary(db, msg);
+  }
   return msg;
 }
 
@@ -1428,7 +1458,7 @@ export async function deleteStaleMempool(
   return results.length;
 }
 
-/** Delete messages + ops (+ votes) for a set of txids. */
+/** Delete messages + ops (+ votes + OAP anchor index rows) for a set of txids. */
 export async function deleteByTxids(db: D1Database, txids: string[]): Promise<void> {
   for (let i = 0; i < txids.length; i += 90) {
     const chunk = txids.slice(i, i + 90);
@@ -1439,6 +1469,11 @@ export async function deleteByTxids(db: D1Database, txids: string[]): Promise<vo
       db.prepare(`DELETE FROM ops WHERE txid IN (${marks})`).bind(...chunk),
       db.prepare(`DELETE FROM messages WHERE txid IN (${marks})`).bind(...chunk),
     ]);
+    await db
+      .prepare(`DELETE FROM oap_anchors WHERE txid IN (${marks})`)
+      .bind(...chunk.map((t) => t.toLowerCase()))
+      .run()
+      .catch(() => undefined);
   }
 }
 
@@ -2395,5 +2430,460 @@ export async function rollbackFrom(db: D1Database, forkHeight: number): Promise<
       .bind(),
     db.prepare('DELETE FROM blocks WHERE height >= ?').bind(forkHeight),
   ]);
+  await db
+    .batch([
+      db
+        .prepare('DELETE FROM oap_anchors WHERE block_height >= ? AND txid NOT IN (SELECT lower(txid) FROM messages)')
+        .bind(forkHeight),
+      db
+        .prepare(
+          'UPDATE oap_anchors SET block_height = NULL, block_hash = NULL, tx_index = NULL, is_mempool = 1 WHERE block_height >= ?'
+        )
+        .bind(forkHeight),
+    ])
+    .catch(() => undefined);
   return groups;
+}
+
+// ---------------------------------------------------------------------------
+// Open Archive Protocol (oap.bitcoin-opreturn@0.5 / @0.6) baton lineage index
+// ---------------------------------------------------------------------------
+
+export interface OapAnchorRecord {
+  txid: string;
+  block_height: number | null;
+  block_hash: string | null;
+  tx_index: number | null;
+  op_return_vout: number;
+  vin0_prev_txid: string | null;
+  vin0_prev_vout: number | null;
+  baton_vout1_sats: number;
+  baton_address: string | null;
+  version: number;
+  mode_code: number;
+  domain_code: number;
+  namespace_hex: string;
+  sequence: number;
+  item_count: number;
+  hash_alg: string;
+  flags: number;
+  commitment_hex: string;
+  slug_hint: string | null;
+  btih_hex: string | null;
+  payload_hex: string;
+  is_mempool: boolean;
+  ts: number;
+}
+
+export function buildOapAnchorRecord(params: {
+  txid: string;
+  ops: ReadonlyArray<{ vout: number; protocol: string; payload_hex: string | null }>;
+  vout1?: {
+    value?: number | null;
+    script?: Uint8Array | string | null;
+    scriptpubkey?: Uint8Array | string | null;
+    address?: string | null;
+  } | null;
+  vin0PrevTxid: string | null;
+  vin0PrevVout: number | null;
+  blockHeight: number | null;
+  blockHash: string | null;
+  txIndex: number | null;
+  isMempool: boolean;
+  ts: number;
+}): OapAnchorRecord | null {
+  const oapOp = params.ops.find((o) => o.protocol === 'oap' && o.payload_hex);
+  if (!oapOp || !oapOp.payload_hex) return null;
+  const anchor = decodeOapOpReturn(hexToBytes(oapOp.payload_hex));
+  if (!anchor) return null;
+
+  const spendable = isSpendableOapBatonOutput(params.vout1);
+  const batonSats = spendable && typeof params.vout1?.value === 'number' ? Math.floor(params.vout1.value) : 0;
+  let batonAddress: string | null = null;
+  if (spendable && params.vout1) {
+    if (typeof params.vout1.address === 'string' && params.vout1.address.length > 0) {
+      batonAddress = params.vout1.address;
+    } else {
+      const raw = params.vout1.script ?? params.vout1.scriptpubkey;
+      if (raw instanceof Uint8Array) batonAddress = scriptToAddress(raw);
+      else if (typeof raw === 'string' && raw.length >= 4) batonAddress = scriptToAddress(hexToBytes(raw));
+    }
+  }
+
+  return {
+    txid: params.txid.toLowerCase(),
+    block_height: params.blockHeight,
+    block_hash: params.blockHash ? params.blockHash.toLowerCase() : null,
+    tx_index: params.txIndex,
+    op_return_vout: oapOp.vout,
+    vin0_prev_txid: params.vin0PrevTxid ? params.vin0PrevTxid.toLowerCase() : null,
+    vin0_prev_vout: params.vin0PrevTxid != null ? params.vin0PrevVout : null,
+    baton_vout1_sats: batonSats,
+    baton_address: batonAddress,
+    version: anchor.version,
+    mode_code: anchor.modeCode,
+    domain_code: anchor.domainCode,
+    namespace_hex: anchor.namespaceHex,
+    sequence: anchor.sequence,
+    item_count: anchor.itemCount,
+    hash_alg: anchor.hashAlgorithm,
+    flags: anchor.flags,
+    commitment_hex: anchor.commitmentDigestHex,
+    slug_hint: anchor.slugHint,
+    btih_hex: anchor.btihLocator,
+    payload_hex: oapOp.payload_hex.toLowerCase(),
+    is_mempool: params.isMempool,
+    ts: params.ts,
+  };
+}
+
+export function upsertOapAnchorStatement(db: D1Database, r: OapAnchorRecord): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO oap_anchors (
+         txid, block_height, block_hash, tx_index, op_return_vout, vin0_prev_txid, vin0_prev_vout,
+         baton_vout1_sats, baton_address, version, mode_code, domain_code, namespace_hex, sequence,
+         item_count, hash_alg, flags, commitment_hex, slug_hint, btih_hex, payload_hex, is_mempool, ts
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(txid) DO UPDATE SET
+         block_height = COALESCE(excluded.block_height, oap_anchors.block_height),
+         block_hash = COALESCE(excluded.block_hash, oap_anchors.block_hash),
+         tx_index = COALESCE(excluded.tx_index, oap_anchors.tx_index),
+         op_return_vout = CASE WHEN excluded.op_return_vout >= 0 THEN excluded.op_return_vout ELSE oap_anchors.op_return_vout END,
+         vin0_prev_txid = COALESCE(excluded.vin0_prev_txid, oap_anchors.vin0_prev_txid),
+         vin0_prev_vout = COALESCE(excluded.vin0_prev_vout, oap_anchors.vin0_prev_vout),
+         baton_vout1_sats = CASE WHEN excluded.baton_vout1_sats > 0 THEN excluded.baton_vout1_sats ELSE oap_anchors.baton_vout1_sats END,
+         baton_address = COALESCE(excluded.baton_address, oap_anchors.baton_address),
+         is_mempool = CASE WHEN COALESCE(excluded.block_height, oap_anchors.block_height) IS NOT NULL THEN 0 ELSE excluded.is_mempool END,
+         ts = CASE WHEN excluded.block_height IS NOT NULL THEN excluded.ts ELSE oap_anchors.ts END`
+    )
+    .bind(
+      r.txid,
+      r.block_height,
+      r.block_hash,
+      r.tx_index,
+      r.op_return_vout,
+      r.vin0_prev_txid,
+      r.vin0_prev_vout,
+      r.baton_vout1_sats,
+      r.baton_address,
+      r.version,
+      r.mode_code,
+      r.domain_code,
+      r.namespace_hex,
+      r.sequence,
+      r.item_count,
+      r.hash_alg,
+      r.flags,
+      r.commitment_hex,
+      r.slug_hint,
+      r.btih_hex,
+      r.payload_hex,
+      r.is_mempool ? 1 : 0,
+      r.ts
+    );
+}
+
+/**
+ * Persist OAP anchor metadata. Silently no-ops if migration 0014 has not yet
+ * been applied to D1 so Worker deploys never fail before migrations run.
+ */
+export async function upsertOapAnchors(db: D1Database, records: OapAnchorRecord[]): Promise<void> {
+  if (records.length === 0) return;
+  const stmts = records.map((r) => upsertOapAnchorStatement(db, r));
+  for (let i = 0; i < stmts.length; i += 40) {
+    await db.batch(stmts.slice(i, i + 40)).catch(() => undefined);
+  }
+}
+
+const OAP_MODE_NAMES: Record<number, string> = {
+  1: 'full_checkpoint',
+  2: 'incremental_checkpoint',
+  3: 'payload_batch',
+  4: 'key_lifecycle',
+};
+
+function mapOapAnchorRow(r: Record<string, unknown>): OapAnchorRecord {
+  return {
+    txid: str(r, 'txid').toLowerCase(),
+    block_height: nullableNum(r, 'block_height'),
+    block_hash: nullableStr(r, 'block_hash'),
+    tx_index: nullableNum(r, 'tx_index'),
+    op_return_vout: num(r, 'op_return_vout'),
+    vin0_prev_txid: nullableStr(r, 'vin0_prev_txid'),
+    vin0_prev_vout: nullableNum(r, 'vin0_prev_vout'),
+    baton_vout1_sats: num(r, 'baton_vout1_sats'),
+    baton_address: nullableStr(r, 'baton_address'),
+    version: num(r, 'version'),
+    mode_code: num(r, 'mode_code'),
+    domain_code: num(r, 'domain_code'),
+    namespace_hex: str(r, 'namespace_hex'),
+    sequence: num(r, 'sequence'),
+    item_count: num(r, 'item_count'),
+    hash_alg: str(r, 'hash_alg'),
+    flags: num(r, 'flags'),
+    commitment_hex: str(r, 'commitment_hex'),
+    slug_hint: nullableStr(r, 'slug_hint'),
+    btih_hex: nullableStr(r, 'btih_hex'),
+    payload_hex: str(r, 'payload_hex'),
+    is_mempool: num(r, 'is_mempool') === 1,
+    ts: num(r, 'ts'),
+  };
+}
+
+export async function getOapBatonSummary(db: D1Database, msg: Message): Promise<OapBatonSummary | null> {
+  const txid = msg.txid.toLowerCase();
+  const rawRow = await db
+    .prepare('SELECT * FROM oap_anchors WHERE txid = ?')
+    .bind(txid)
+    .first<Record<string, unknown>>()
+    .catch(() => null);
+  if (!rawRow) return null;
+  const cur = mapOapAnchorRow(rawRow);
+  const layoutValid = cur.op_return_vout === 0;
+  const batonSpendable = layoutValid && cur.baton_vout1_sats >= OAP_MIN_BATON_SATS;
+
+  const [prevRaw, nextRes] = await Promise.all([
+    cur.vin0_prev_txid
+      ? db
+          .prepare('SELECT * FROM oap_anchors WHERE txid = ?')
+          .bind(cur.vin0_prev_txid)
+          .first<Record<string, unknown>>()
+          .catch(() => null)
+      : Promise.resolve(null),
+    db
+      .prepare(
+        'SELECT * FROM oap_anchors INDEXED BY idx_oap_anchors_prev WHERE vin0_prev_txid IS NOT NULL AND vin0_prev_txid = ? AND vin0_prev_vout = 1 ORDER BY COALESCE(block_height, 999999999) ASC, COALESCE(tx_index, 999999) ASC, txid ASC LIMIT 10'
+      )
+      .bind(txid)
+      .all<Record<string, unknown>>()
+      .catch(() => ({ results: [] as Record<string, unknown>[] })),
+  ]);
+
+  let prevAnchor: OapBatonNeighbor | null = null;
+  let prevVerified = false;
+  if (prevRaw) {
+    const p = mapOapAnchorRow(prevRaw);
+    prevVerified =
+      layoutValid &&
+      cur.vin0_prev_vout === 1 &&
+      p.op_return_vout === 0 &&
+      p.baton_vout1_sats >= OAP_MIN_BATON_SATS &&
+      p.namespace_hex === cur.namespace_hex &&
+      p.sequence + 1 === cur.sequence;
+    prevAnchor = {
+      txid: p.txid,
+      sequence: p.sequence,
+      mode: OAP_MODE_NAMES[p.mode_code] ?? 'unknown',
+      block_height: p.block_height,
+      is_mempool: p.is_mempool,
+      baton_verified: prevVerified,
+    };
+  }
+
+  let continuityStatus: OapBatonSummary['continuity_status'];
+  if (!layoutValid) {
+    continuityStatus = 'unverified_spoof';
+  } else if (cur.sequence === 0) {
+    continuityStatus = 'genesis_anchor';
+  } else if (prevVerified) {
+    continuityStatus = 'baton_verified';
+  } else if ((cur.flags & 0x08) !== 0) {
+    continuityStatus = 'baton_reset_claim';
+  } else if (cur.vin0_prev_txid != null && cur.vin0_prev_vout === 1 && !prevRaw) {
+    continuityStatus = 'parent_unindexed';
+  } else {
+    continuityStatus = 'unverified_spoof';
+  }
+
+  const nextAnchors: OapBatonNeighbor[] = nextRes.results.map((nr) => {
+    const c = mapOapAnchorRow(nr);
+    const verified =
+      batonSpendable &&
+      c.op_return_vout === 0 &&
+      c.namespace_hex === cur.namespace_hex &&
+      c.sequence === cur.sequence + 1;
+    return {
+      txid: c.txid,
+      sequence: c.sequence,
+      mode: OAP_MODE_NAMES[c.mode_code] ?? 'unknown',
+      block_height: c.block_height,
+      is_mempool: c.is_mempool,
+      baton_verified: verified,
+    };
+  });
+
+  return {
+    op_return_vout: cur.op_return_vout,
+    layout_valid: layoutValid,
+    vin0_prev_txid: cur.vin0_prev_txid,
+    vin0_prev_vout: cur.vin0_prev_vout,
+    baton_vout1_sats: cur.baton_vout1_sats,
+    baton_address: cur.baton_address,
+    baton_spendable: batonSpendable,
+    continuity_status: continuityStatus,
+    prev_anchor: prevAnchor,
+    next_anchors: nextAnchors,
+  };
+}
+
+export interface OapLineageReport {
+  network: 'mainnet';
+  genesis_txid: string;
+  namespace_hex: string;
+  chain_only_observer: true;
+  tip: { txid: string; sequence: number; baton_spendable: boolean } | null;
+  steps: Array<{
+    sequence: number;
+    txid: string;
+    status: string;
+    block_height: number | null;
+    block_hash: string | null;
+    tx_index: number | null;
+    is_mempool: boolean;
+    baton_vout1_sats: number;
+    baton_address: string | null;
+    baton_spendable: boolean;
+    version: 5 | 6;
+    mode: string;
+    domain: string;
+    item_count: number;
+    hash_algorithm: string;
+    commitment_digest_hex: string;
+    btih_locator: string | null;
+    slug_hint: string | null;
+    claims: {
+      pq_signed: boolean;
+      sharded_super_root: boolean;
+      baton_reset: boolean;
+    };
+  }>;
+  reset_claims: Array<{
+    sequence: number;
+    txid: string;
+    block_height: number | null;
+    tx_index: number | null;
+    commitment_digest_hex: string;
+    btih_locator: string | null;
+  }>;
+  rejected_spoofs: string[];
+}
+
+/**
+ * Trace a catalog's UTXO baton lineage keyed strictly by ('mainnet', genesisTxid)
+ * per oap.bitcoin-opreturn@0.6 §5. Never trusts the 8-byte namespace tag alone,
+ * treats pq_signed / baton_reset bits strictly as header claims, and never emits
+ * automatic magnet recovery URIs on chain-only views.
+ */
+export async function traceOapLineage(db: D1Database, genesisTxid: string): Promise<OapLineageReport | null> {
+  const cleanGenesis = genesisTxid.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanGenesis)) return null;
+
+  const genesisRaw = await db
+    .prepare('SELECT * FROM oap_anchors WHERE txid = ?')
+    .bind(cleanGenesis)
+    .first<Record<string, unknown>>()
+    .catch(() => null);
+  if (!genesisRaw) return null;
+  const genesisRow = mapOapAnchorRow(genesisRaw);
+  if (genesisRow.sequence !== 0 || genesisRow.op_return_vout !== 0) return null;
+
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM oap_anchors INDEXED BY idx_oap_anchors_ns_seq
+        WHERE namespace_hex = ?
+        ORDER BY CASE WHEN block_height IS NULL THEN 1 ELSE 0 END ASC,
+                 block_height ASC,
+                 COALESCE(tx_index, 999999) ASC,
+                 sequence ASC,
+                 txid ASC
+        LIMIT 2000`
+    )
+    .bind(genesisRow.namespace_hex)
+    .all<Record<string, unknown>>()
+    .catch(() => ({ results: [genesisRaw] }));
+
+  const byTxid = new Map<string, OapAnchorRecord>();
+  for (const r of results) {
+    const mapped = mapOapAnchorRow(r);
+    byTxid.set(mapped.txid, mapped);
+  }
+  byTxid.set(genesisRow.txid, genesisRow);
+
+  const ordered: OapAnchorRecord[] = [genesisRow];
+  for (const r of byTxid.values()) {
+    if (r.txid !== genesisRow.txid) ordered.push(r);
+  }
+
+  const tracker = new OapLineageTracker('mainnet', cleanGenesis, false);
+  for (const rec of ordered) {
+    const decoded = decodeOapOpReturn(hexToBytes(rec.payload_hex));
+    if (!decoded) continue;
+    tracker.ingest(decoded, {
+      txid: rec.txid,
+      blockHeight: rec.block_height ?? 0,
+      blockHash: rec.block_hash ?? '',
+      txIndex: rec.tx_index ?? 0,
+      opReturnVout: rec.op_return_vout,
+      hasSpendableBatonVout1: rec.op_return_vout === 0 && rec.baton_vout1_sats >= OAP_MIN_BATON_SATS,
+      vin0PrevTxid: rec.vin0_prev_txid,
+      vin0PrevVout: rec.vin0_prev_vout,
+    });
+  }
+
+  const tip = tracker.tip();
+  return {
+    network: 'mainnet',
+    genesis_txid: cleanGenesis,
+    namespace_hex: genesisRow.namespace_hex,
+    chain_only_observer: true,
+    tip: tip
+      ? {
+          txid: tip.txid,
+          sequence: tip.sequence,
+          baton_spendable: Boolean(tip.hasSpendableBatonVout1),
+        }
+      : null,
+    steps: tracker.history().map((ev) => {
+      const rec = byTxid.get(ev.txid);
+      const spendable = Boolean(rec && rec.op_return_vout === 0 && rec.baton_vout1_sats >= OAP_MIN_BATON_SATS);
+      return {
+        sequence: ev.anchor.sequence,
+        txid: ev.txid,
+        status: ev.status,
+        block_height: rec?.block_height ?? null,
+        block_hash: rec?.block_hash ?? null,
+        tx_index: rec?.tx_index ?? null,
+        is_mempool: rec?.is_mempool ?? false,
+        baton_vout1_sats: rec?.baton_vout1_sats ?? 0,
+        baton_address: rec?.baton_address ?? null,
+        baton_spendable: spendable,
+        version: ev.anchor.version,
+        mode: ev.anchor.mode,
+        domain: ev.anchor.domain,
+        item_count: ev.anchor.itemCount,
+        hash_algorithm: ev.anchor.hashAlgorithm,
+        commitment_digest_hex: ev.anchor.commitmentDigestHex,
+        btih_locator: ev.anchor.btihLocator,
+        slug_hint: ev.anchor.slugHint,
+        claims: {
+          pq_signed: ev.anchor.pqSigned,
+          sharded_super_root: ev.anchor.shardedSuperRoot,
+          baton_reset: ev.anchor.batonReset,
+        },
+      };
+    }),
+    reset_claims: tracker.resets().map((ev) => {
+      const rec = byTxid.get(ev.txid);
+      return {
+        sequence: ev.anchor.sequence,
+        txid: ev.txid,
+        block_height: rec?.block_height ?? null,
+        tx_index: rec?.tx_index ?? null,
+        commitment_digest_hex: ev.anchor.commitmentDigestHex,
+        btih_locator: ev.anchor.btihLocator,
+      };
+    }),
+    rejected_spoofs: [...tracker.spoofs()],
+  };
 }

@@ -369,6 +369,14 @@ app.get('/api/block/:height', async (c) => {
   return c.json(block, 200, { 'cache-control': 'public, max-age=300' });
 });
 
+app.get('/api/oap/lineage/:genesis_txid', async (c) => {
+  const raw = String(c.req.param('genesis_txid') ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(raw)) return jsonError('invalid genesis_txid (expected 64-char hex)', 400);
+  const lineage = await db.traceOapLineage(c.env.DB, raw);
+  if (!lineage) return jsonError('OAP genesis anchor (seq 0 at vout 0) not found', 404);
+  return c.json(lineage, 200, jsonHeaders(30));
+});
+
 app.get('/api/chat', async (c) => {
   const rawCollection = c.req.query('collection_id');
   const collectionId = rawCollection ? Number(rawCollection) : undefined;
@@ -1305,6 +1313,21 @@ app.all('/mcp', async (c) => {
         });
       }
 
+      if (toolName === 'trace_oap_lineage') {
+        const genesisTxid = String(args.genesis_txid || '').trim().toLowerCase();
+        const lineage = /^[0-9a-f]{64}$/.test(genesisTxid)
+          ? await db.traceOapLineage(c.env.DB, genesisTxid).catch(() => null)
+          : null;
+        return c.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: lineage ? JSON.stringify(lineage, null, 2) : 'OAP genesis anchor not found' }],
+            isError: !lineage,
+          },
+        });
+      }
+
       if (toolName === 'get_protocols') {
         const [protocols, ticks, chain] = await Promise.all([
           db.listProtocols(c.env.DB).catch(() => []),
@@ -1991,20 +2014,22 @@ app.get('/tick/:tick', async (c) => {
   const mine = stats.filter((s) => s.tick === tick);
   const count = mine.reduce((n, s) => n + s.count, 0);
   const protocols = mine.map((s) => s.protocol);
-  if (wantsMarkdown(c)) return markdownResponse(renderTickMarkdown(origin, tick, count), origin);
+  const isOapNs = FV.isOapTick(tick, undefined, mine);
+  const tickDisplay = FV.fmtTick(tick, undefined, mine);
+  if (wantsMarkdown(c)) return markdownResponse(renderTickMarkdown(origin, tick, count, isOapNs), origin);
   // The client's tick head reads the same top-40 ticker list it loads for /protocols.
   const top = await cachedValue<Awaited<ReturnType<typeof db.listTicks>>>(origin, 'ticks:1:0::40', 300, () => db.listTicks(c.env.DB, undefined, 0, 40)).catch(() => []);
   const { view, shell } = await feedViewFor(c, 'tick', { tick, ticks: top });
   applyDiscoveryHeaders(c, origin);
   const crumbs = buildBreadcrumbSchema(origin, [
     { name: 'Home', path: '/' },
-    { name: 'Tickers', path: '/feed?kind=all' },
-    { name: `$${tick}`, path: `/tick/${encodeURIComponent(tick)}` },
+    { name: isOapNs ? 'Namespaces' : 'Tickers', path: '/feed?kind=all' },
+    { name: tickDisplay, path: `/tick/${encodeURIComponent(tick)}` },
   ]);
   return c.html(
     renderIndex({
-      title: `$${tick} on Bitcoin OP_RETURN \u2014 The Permanent Record`,
-      description: `${count} ${tick} token operations${protocols.length ? ' via ' + protocols.join(', ') : ''}, decoded from every scanned Bitcoin block.`,
+      title: `${tickDisplay} on Bitcoin OP_RETURN \u2014 The Permanent Record`,
+      description: `${count} ${tick} ${isOapNs ? 'catalog anchors' : 'token operations'}${protocols.length ? ' via ' + protocols.join(', ') : ''}, decoded from every scanned Bitcoin block.`,
       url: `${origin}/tick/${encodeURIComponent(tick)}`,
       image: `${origin}/og/tick/${encodeURIComponent(tick)}.png`,
       jsonLd: crumbs,
@@ -2225,8 +2250,9 @@ app.get('/og/tick/:tick', async (c) => {
   const tick = tickParam(decodeURIComponent(c.req.param('tick')).replace(/\.png$/, ''));
   if (!tick) return c.notFound();
   const stats = await db.listTicks(c.env.DB, undefined, 0, 500).catch(() => []);
-  const count = stats.filter((s) => s.tick === tick).reduce((n, s) => n + s.count, 0);
-  return pngResponse(await svgToPng(categoryCardSvg(`$${tick}`, count)));
+  const mine = stats.filter((s) => s.tick === tick);
+  const count = mine.reduce((n, s) => n + s.count, 0);
+  return pngResponse(await svgToPng(categoryCardSvg(FV.fmtTick(tick, undefined, mine), count)));
 });
 
 app.get('/og/address/:address', async (c) => {

@@ -22,6 +22,7 @@ export interface FeedMessage {
   sender?: string | null;
   recipient?: string | null;
   monitored_address?: string | null;
+  oap_baton?: import('./types').OapBatonSummary | null;
 }
 
 export interface FeedView {
@@ -111,6 +112,30 @@ declare const FV: {
   protoBlurb(p: string): string;
   isTokenProto(p: string | null | undefined): boolean;
   isProto(m: FeedMessage | null | undefined): boolean;
+  isOapTick(tick: string | null | undefined, protocol?: string | null, ticksList?: Array<{ tick: string; protocol: string }>): boolean;
+  fmtTick(tick: string | null | undefined, protocol?: string | null, ticksList?: Array<{ tick: string; protocol: string }>): string;
+  oapUnitCount(op: string | null | undefined, amount: unknown): string;
+  parseOapHex(hex: string | null | undefined): {
+    version: 5 | 6;
+    modeCode: number;
+    mode: string;
+    modeTitle: string;
+    domainCode: number;
+    domainLabel: string;
+    namespaceHex: string;
+    sequence: number;
+    itemCount: number;
+    hashAlg: string;
+    flags: number;
+    pqSigned: boolean;
+    hasLocator: boolean;
+    shardedSuperRoot: boolean;
+    batonReset: boolean;
+    commitmentHex: string;
+    btihHex: string | null;
+    slugHint: string | null;
+  } | null;
+  oapInspectorHTML(m: FeedView['detail'] | null | undefined): string;
   fmtAmt(a: unknown): string;
   primaryOp(m: FeedMessage): { protocol: string; op: string | null; tick: string | null; amount: string | null } | null;
   splitMedia(content: string | null | undefined): { text: string; images: string[]; files: string[] };

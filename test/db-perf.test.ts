@@ -473,4 +473,111 @@ describe('D1 query plans & performance optimizations (migrations 0001..0013)', (
     expect(await db.insertMessage(d1, payload)).toBe(false);
     expect(executed.filter((s) => s.sql.trim().startsWith('UPDATE')).length).toBe(0);
   });
+
+  it('prevents copycat OAP spoof replays from collapsing or superseding genuine baton anchors, and traces/rolls back oap_anchors', async () => {
+    const { d1 } = createSqliteD1();
+    const seq0Hex =
+      '4f4150060101c1930f20a2b661dd000000000000000102037a7565e8b04a41fbb391fb5d92f94048ea7812d13468d7a03657f070572ed8af425449480101010101010101010101010101010101010101';
+    const seq1Hex =
+      '4f4150060201c1930f20a2b661dd00000001000000010203c41dd7740dc64905629b500cc89be9b72438dc9a68777b025c59368963cab789425449480303030303030303030303030303030303030303';
+    const seq2ResetHex =
+      '4f4150060401c1930f20a2b661dd000000020000000102098bf04f2b779a3ff3f25200d8aaafa5a2b69e9abe7fc882c679e4ff1dea2b0f5d';
+
+    const wrap = (h: string) => {
+      const len = h.length / 2;
+      return (len <= 0x4b ? '6a' + len.toString(16).padStart(2, '0') : '6a4c' + len.toString(16).padStart(2, '0')) + h;
+    };
+
+    const txGenesis = '10'.repeat(32);
+    const txRivalGenesis = 'ff'.repeat(32);
+    const txSeq1Valid = '20'.repeat(32);
+    const txSeq1Copycat = '99'.repeat(32);
+    const txSeq2Reset = '30'.repeat(32);
+    const batonScript = '0014' + '22'.repeat(20);
+
+    const storeOapTx = async (opts: {
+      txid: string;
+      payloadHex: string;
+      height: number;
+      txIndex: number;
+      ts: number;
+      vin0PrevTxid: string | null;
+      vin0PrevVout: number | null;
+    }) => {
+      const decoded = decodeTx([
+        { scriptpubkey: wrap(opts.payloadHex), value: 0 },
+        { scriptpubkey: batonScript, scriptpubkey_address: 'bc1qbaton', value: 546 },
+      ]);
+      await db.insertMessage(d1, {
+        txid: opts.txid,
+        address: 'bc1qbaton',
+        content: decoded.content,
+        raw_hex: null,
+        is_mempool: false,
+        fee_sats: 300,
+        fee_rate: 1.5,
+        block_time: opts.ts,
+        block_height: opts.height,
+        sender: 'bc1qpublisher',
+        protocol: decoded.protocol,
+        recipient: 'bc1qbaton',
+        monitored_address: null,
+        content_hash: db.messageContentHash(decoded.protocol, opts.txid, decoded.content, decoded.ops[0]?.payload_hex),
+        ops: decoded.ops,
+      });
+      const rec = db.buildOapAnchorRecord({
+        txid: opts.txid,
+        ops: decoded.ops,
+        vout1: { value: 546, scriptpubkey: batonScript, address: 'bc1qbaton' },
+        vin0PrevTxid: opts.vin0PrevTxid,
+        vin0PrevVout: opts.vin0PrevVout,
+        blockHeight: opts.height,
+        blockHash: opts.height.toString(16).padStart(64, '0'),
+        txIndex: opts.txIndex,
+        isMempool: false,
+        ts: opts.ts,
+      });
+      expect(rec).not.toBeNull();
+      await db.upsertOapAnchors(d1, [rec!]);
+    };
+
+    await storeOapTx({ txid: txGenesis, payloadHex: seq0Hex, height: 890_100, txIndex: 1, ts: 1_766_000_000, vin0PrevTxid: 'aa'.repeat(32), vin0PrevVout: 0 });
+    await storeOapTx({ txid: txRivalGenesis, payloadHex: seq0Hex, height: 890_100, txIndex: 2, ts: 1_766_000_001, vin0PrevTxid: 'bb'.repeat(32), vin0PrevVout: 0 });
+    await storeOapTx({ txid: txSeq1Valid, payloadHex: seq1Hex, height: 890_101, txIndex: 1, ts: 1_766_000_600, vin0PrevTxid: txGenesis, vin0PrevVout: 1 });
+    // Later copycat replay carrying identical payloadHex and identical recipient address 'bc1qbaton'
+    await storeOapTx({ txid: txSeq1Copycat, payloadHex: seq1Hex, height: 890_102, txIndex: 1, ts: 1_766_001_200, vin0PrevTxid: 'cc'.repeat(32), vin0PrevVout: 0 });
+    await storeOapTx({ txid: txSeq2Reset, payloadHex: seq2ResetHex, height: 890_102, txIndex: 2, ts: 1_766_001_201, vin0PrevTxid: 'dd'.repeat(32), vin0PrevVout: 0 });
+
+    // Genuine Seq #1 anchor must NEVER be marked is_dup=1 by the newer copycat replay
+    const validMsg = await db.getMessageByTxid(d1, txSeq1Valid);
+    const spoofMsg = await db.getMessageByTxid(d1, txSeq1Copycat);
+    expect(validMsg?.is_dup).toBe(0);
+    expect(spoofMsg?.is_dup).toBe(0);
+    expect(validMsg?.oap_baton?.continuity_status).toBe('baton_verified');
+    expect(validMsg?.oap_baton?.prev_anchor?.txid).toBe(txGenesis);
+    expect(spoofMsg?.oap_baton?.continuity_status).toBe('unverified_spoof');
+
+    // Genesis anchor links forward to verified Seq #1
+    const genMsg = await db.getMessageByTxid(d1, txGenesis);
+    expect(genMsg?.oap_baton?.continuity_status).toBe('genesis_anchor');
+    expect(genMsg?.oap_baton?.next_anchors).toHaveLength(1);
+    expect(genMsg?.oap_baton?.next_anchors[0]).toMatchObject({ txid: txSeq1Valid, sequence: 1, baton_verified: true });
+
+    // Lineage trace keyed strictly by ('mainnet', txGenesis) ignores rival genesis with same 8-byte namespace tag
+    const lineage = await db.traceOapLineage(d1, txGenesis);
+    expect(lineage).not.toBeNull();
+    expect(lineage!.chain_only_observer).toBe(true);
+    expect(lineage!.steps.map((s) => s.txid)).toEqual([txGenesis, txSeq1Valid]);
+    expect(lineage!.tip).toEqual({ txid: txSeq1Valid, sequence: 1, baton_spendable: true });
+    expect(lineage!.reset_claims.map((r) => r.txid)).toEqual([txSeq2Reset]);
+    expect(lineage!.rejected_spoofs).toContain(txSeq1Copycat);
+    expect(lineage!.steps.some((s) => s.txid === txRivalGenesis)).toBe(false);
+
+    // Reorg rollback from height 890102 cleans up orphaned oap_anchors rows
+    await db.rollbackFrom(d1, 890_102);
+    const afterReorg = await db.traceOapLineage(d1, txGenesis);
+    expect(afterReorg!.steps.map((s) => s.txid)).toEqual([txGenesis, txSeq1Valid]);
+    expect(afterReorg!.reset_claims).toHaveLength(0);
+    expect(afterReorg!.rejected_spoofs).toHaveLength(0);
+  });
 });

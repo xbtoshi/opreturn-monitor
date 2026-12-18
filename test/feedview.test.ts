@@ -245,4 +245,109 @@ describe('feedview: message page and chat rooms', () => {
       else expect(clientFV.chatHTML(v)).toBe(FV.chatHTML(v));
     }
   });
+
+  it('renders OAP catalog namespaces without $ currency prefix and exposes full 64-hex digest + 40-hex BTIH in detailHTML', () => {
+    const oapHex =
+      '4f4150060101c1930f20a2b661dd000000000000132f02037a7565e8b04a41fbb391fb5d92f94048ea7812d13468d7a03657f070572ed8af42544948897d18835046903ee8cd7d2c9afafc46f453a710';
+    const oapRow = {
+      id: 90,
+      txid: '7'.repeat(64),
+      address: 'bc1qbaton0000000000000000000',
+      recipient: 'bc1qbaton0000000000000000000',
+      content:
+        'OAP v0.6 [AI Models] ns:c1930f20a2b661dd · Seq #0 (Full: 4,911 total items) · PQ-claim · btih:897d18835046… · sha256:7a7565e8b04a…',
+      category: null,
+      protocol: 'oap',
+      ops: [
+        {
+          vout: 0,
+          protocol: 'oap',
+          op: 'full_checkpoint',
+          tick: 'ns:c1930f20a2b661dd',
+          amount: '4911',
+          payload_hex: oapHex,
+        },
+      ],
+      oap_baton: {
+        op_return_vout: 0,
+        layout_valid: true,
+        vin0_prev_txid: null,
+        vin0_prev_vout: null,
+        baton_vout1_sats: 546,
+        baton_address: 'bc1qbaton0000000000000000000',
+        baton_spendable: true,
+        continuity_status: 'genesis_anchor' as const,
+        prev_anchor: null,
+        next_anchors: [
+          {
+            txid: '8'.repeat(64),
+            sequence: 1,
+            mode: 'incremental_checkpoint',
+            block_height: 890_101,
+            is_mempool: false,
+            baton_verified: true,
+          },
+        ],
+      },
+      likes: 2,
+      is_mempool: 0,
+      block_height: 890_100,
+      block_time: 1_700_000_000,
+    };
+
+    const row = FV.rowHTML(base, oapRow);
+    expect(row).toContain('<span>full_checkpoint</span><span class="amt">4,911 items</span><a class="tk" href="/tick/ns%3Ac1930f20a2b661dd">ns:c1930f20a2b661dd</a><span class="arrow">baton →</span>');
+    expect(row).not.toContain('$ns:');
+
+    const pFeed = FV.feedHTML(
+      view({
+        pathname: '/p/oap',
+        kind: 'all',
+        protocol: 'oap',
+        protocols: [{ protocol: 'oap', count: 1 }],
+        ticks: [{ tick: 'ns:c1930f20a2b661dd', protocol: 'oap', count: 1 }],
+        feed: [oapRow],
+      })
+    );
+    expect(pFeed).toContain('Namespaces seen');
+    expect(pFeed).toContain('NAMESPACES ON OAP');
+    expect(pFeed).not.toContain('$ns:');
+
+    const nsFeed = FV.feedHTML(
+      view({
+        pathname: '/tick/ns%3Ac1930f20a2b661dd',
+        kind: 'all',
+        tick: 'ns:c1930f20a2b661dd',
+        ticks: [{ tick: 'ns:c1930f20a2b661dd', protocol: 'oap', count: 1 }],
+        feed: [oapRow],
+      })
+    );
+    expect(nsFeed).toContain('CATALOG NAMESPACE');
+    expect(nsFeed).toContain('page-title">ns:c1930f20a2b661dd<');
+    expect(nsFeed).not.toContain('$ns:');
+
+    const detView = view({ pathname: '/m/' + oapRow.txid, detail: oapRow });
+    const det = FV.detailHTML(detView as never);
+    expect(det).toContain('class="crypto-envelope oap"');
+    expect(det).toContain('sha256:7a7565e8b04a41fbb391fb5d92f94048ea7812d13468d7a03657f070572ed8af');
+    expect(det).toContain('897d18835046903ee8cd7d2c9afafc46f453a710');
+    expect(det).toContain('data-copy="7a7565e8b04a41fbb391fb5d92f94048ea7812d13468d7a03657f070572ed8af"');
+    expect(det).toContain('data-copy="897d18835046903ee8cd7d2c9afafc46f453a710"');
+    expect(det).toContain('pq_signed (header claim)');
+    expect(det).toContain('Genesis Anchor (Seq #0)');
+    expect(det).toContain('Seq #1 ✓ →');
+    expect(det).toContain('/api/oap/lineage/' + oapRow.txid);
+    // Per oap.bitcoin-opreturn@0.6 §5, chain-only observers suppress automatic magnet recovery links
+    expect(det).not.toContain('magnet:?');
+
+    const ui = readFileSync(new URL('../src/ui.ts', import.meta.url), 'utf8');
+    const src = ui
+      .slice(ui.indexOf('/*__FEEDVIEW_START__*/'), ui.indexOf('/*__FEEDVIEW_END__*/'))
+      .replace(/\\\$\{/g, '${')
+      .replace(/\\`/g, '`')
+      .replace(/\\\\/g, '\\');
+    const clientFV = new Function(src + '\nreturn FV;')() as typeof FV;
+    expect(clientFV.detailHTML(detView as never)).toBe(det);
+    expect(clientFV.feedHTML(pFeed ? view({ pathname: '/p/oap', kind: 'all', protocol: 'oap', protocols: [{ protocol: 'oap', count: 1 }], ticks: [{ tick: 'ns:c1930f20a2b661dd', protocol: 'oap', count: 1 }], feed: [oapRow] }) : base)).toBe(pFeed);
+  });
 });

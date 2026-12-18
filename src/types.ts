@@ -65,6 +65,35 @@ export interface Message {
   is_dup?: number;
   /** Decoded OP_RETURN outputs (detail queries only). */
   ops?: MessageOp[];
+  /** Chain-level UTXO baton continuity summary for OAP anchors (detail queries only). */
+  oap_baton?: OapBatonSummary | null;
+}
+
+export interface OapBatonNeighbor {
+  txid: string;
+  sequence: number;
+  mode: string;
+  block_height: number | null;
+  is_mempool: boolean;
+  baton_verified: boolean;
+}
+
+export interface OapBatonSummary {
+  op_return_vout: number;
+  layout_valid: boolean;
+  vin0_prev_txid: string | null;
+  vin0_prev_vout: number | null;
+  baton_vout1_sats: number;
+  baton_address: string | null;
+  baton_spendable: boolean;
+  continuity_status:
+    | 'genesis_anchor'
+    | 'baton_verified'
+    | 'baton_reset_claim'
+    | 'parent_unindexed'
+    | 'unverified_spoof';
+  prev_anchor: OapBatonNeighbor | null;
+  next_anchors: OapBatonNeighbor[];
 }
 
 /** One bubble in the chat view: a feed message plus who wrote it. */

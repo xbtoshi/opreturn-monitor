@@ -42,12 +42,42 @@ var FV = (function () {
   function catSlug(c) { return String(c || '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').replace(/--+/g, '-'); }
   function catDot(c) { return HOSTILE[c] ? 'sig' : (c === 'Other' || !c ? 'mute' : ''); }
   var PROTO_LABEL = { text: 'Message', binary: 'Binary', runes: 'Runes', omni: 'Omni Layer', thorchain: 'THORChain', 'bridge-memo': 'Bridge memo', 'evm-hash': 'EVM hash', 'btc-address': 'BTC address', 'witness-commitment': 'Witness commitment', rootstock: 'Rootstock', 'core-dao': 'Core DAO', exsat: 'exSat', stacks: 'Stacks', syscoin: 'Syscoin', lifi: 'LI.FI', 'data-uri': 'Inline file', nft: 'NFT', oap: 'Open Archive Protocol', satflow: 'SATFLOW', 'brc20-prog': 'BRC20PROG', dio: 'DIO', alpn: 'ALPN', opentimestamps: 'OpenTimestamps', docproof: 'Proof of Existence', openassets: 'Open Assets', rift: 'Rift', hash: 'Hash', pw: 'PW family', tag: 'Tag', counterparty: 'Counterparty', vlgr: 'VLGR', atlnotice: 'atlnotice', bernstein: 'Bernstein', anchor: 'Anchor', 'cb-hash': 'CB hash', stamphash: 'StmpHash', mtld: 'MTLD', soda: 'SODA', sentinel: 'Sentinel', ledge: 'lEdge', bitfee: 'bitfee', symb: 'SYMB', pond: 'POND', yuna: 'YUNA', did: 'W3C DID', timeseal: 'Timeseal', pqrgb: 'PQRGB', rgb: 'RGB', cleave: 'CLEAVE', aibtc: 'aibtc', bmm: 'Drivechain BMM', keyless: 'KEYLESS', sdex: 'SDEX', bttypay: 'bttypay', fp: 'FP', qh1: 'QH1', aede: 'AEDE', ain: 'AIN', ipfs: 'IPFS', stamp: 'Bitcoin Stamps', pumpologia: 'Pumpologia', rsp: 'RSP Registry', verigent: 'Verigent', arkv: 'ARKV', top8: 'TOP8', tbp2: 'TBP2' };
-  var PROTO_BLURB = { 'ico-20': 'JSON token operations such as the $LEAF mints sent to the Genesis address.', 'crc-20': 'JSON token operations such as the $LEAF mints sent to the Genesis address.', 'brc-20': 'JSON token operations.', 'clean-20': 'JSON token operations using the CLEAN-20 schema.', 'lucky-20': 'JSON token operations using the lucky-20 schema.', omni: 'Omni Layer transfers, mostly Tether (USDT) simple sends.', thorchain: 'THORChain outbound (OUT:) and refund memos plus swap, limit-order and vault instructions.', 'bridge-memo': 'Cross-chain bridge memos naming the destination asset and address.', 'evm-hash': '32-byte EVM transaction hashes, deposit receipts and 20-byte EVM addresses.', 'btc-address': 'Bare Bitcoin destination addresses recorded in OP_RETURN outputs.', lifi: 'LI.FI bridge routing markers.', rootstock: 'Rootstock merge-mining commitments (RSKBLOCK:).', stacks: 'Stacks block commits, leader keys and STX operations.', 'core-dao': 'Core DAO validator delegation tags.', exsat: 'exSat data-availability tags.', syscoin: 'Syscoin merge-mining commitments.', oap: 'Open Archive Protocol (OAP) snapshot and stream anchor commitments.', opentimestamps: 'OpenTimestamps calendar Merkle root attestations.', docproof: 'Proof of Existence SHA-256 document timestamp commitments.', openassets: 'Open Assets colored-coin marker outputs.', counterparty: 'Counterparty protocol transactions (CNTRPRTY).', satflow: 'Bare protocol marker with no readable payload.', 'brc20-prog': 'Bare protocol marker with no readable payload.', dio: 'DIO protocol markers and funding tags.', alpn: 'Bare protocol marker with no readable payload.', symb: 'SYMB identifier tags.', pond: 'POND pipe-delimited token and frog operations.', yuna: 'YUNA claim commitments (YUNA-CLAIM:).', did: 'Decentralized Identifier (W3C DID) anchor strings.', timeseal: 'Timeseal SHA-256 timestamp hashes.', pumpologia: 'JSON array tuple operations (pumpologia).', rsp: 'Strain VCF SHA-256 registry records.', bmm: 'Drivechain Blind Merged Mining (BMM) SHA-256 commitments.', ipfs: 'IPFS content identifiers (CIDv0 / CIDv1 / ipfs:// URIs).', 'data-uri': 'Files etched as data: URIs, rendered inline when they are images.', nft: 'JSON NFT mints and transfers.' };
+  var PROTO_BLURB = { 'ico-20': 'JSON token operations such as the $LEAF mints sent to the Genesis address.', 'crc-20': 'JSON token operations such as the $LEAF mints sent to the Genesis address.', 'brc-20': 'JSON token operations.', 'clean-20': 'JSON token operations using the CLEAN-20 schema.', 'lucky-20': 'JSON token operations using the lucky-20 schema.', omni: 'Omni Layer transfers, mostly Tether (USDT) simple sends.', thorchain: 'THORChain outbound (OUT:) and refund memos plus swap, limit-order and vault instructions.', 'bridge-memo': 'Cross-chain bridge memos naming the destination asset and address.', 'evm-hash': '32-byte EVM transaction hashes, deposit receipts and 20-byte EVM addresses.', 'btc-address': 'Bare Bitcoin destination addresses recorded in OP_RETURN outputs.', lifi: 'LI.FI bridge routing markers.', rootstock: 'Rootstock merge-mining commitments (RSKBLOCK:).', stacks: 'Stacks block commits, leader keys and STX operations.', 'core-dao': 'Core DAO validator delegation tags.', exsat: 'exSat data-availability tags.', syscoin: 'Syscoin merge-mining commitments.', oap: 'Open Archive Protocol (OAP) catalog checkpoints, recursive digests, BTIH locators, and UTXO baton anchors.', opentimestamps: 'OpenTimestamps calendar Merkle root attestations.', docproof: 'Proof of Existence SHA-256 document timestamp commitments.', openassets: 'Open Assets colored-coin marker outputs.', counterparty: 'Counterparty protocol transactions (CNTRPRTY).', satflow: 'Bare protocol marker with no readable payload.', 'brc20-prog': 'Bare protocol marker with no readable payload.', dio: 'DIO protocol markers and funding tags.', alpn: 'Bare protocol marker with no readable payload.', symb: 'SYMB identifier tags.', pond: 'POND pipe-delimited token and frog operations.', yuna: 'YUNA claim commitments (YUNA-CLAIM:).', did: 'Decentralized Identifier (W3C DID) anchor strings.', timeseal: 'Timeseal SHA-256 timestamp hashes.', pumpologia: 'JSON array tuple operations (pumpologia).', rsp: 'Strain VCF SHA-256 registry records.', bmm: 'Drivechain Blind Merged Mining (BMM) SHA-256 commitments.', ipfs: 'IPFS content identifiers (CIDv0 / CIDv1 / ipfs:// URIs).', 'data-uri': 'Files etched as data: URIs, rendered inline when they are images.', nft: 'JSON NFT mints and transfers.' };
   var TOKEN_PROTO = /-20$|^src-|^orc-|^brc|^drc-|^ltc-|^nft$/;
   function protoLabel(p) { p = String(p || ''); return PROTO_LABEL[p] || p.toUpperCase(); }
   function protoBlurb(p) { return PROTO_BLURB[p] || (/-20$/.test(p) ? 'JSON token operations.' : 'Structured protocol data decoded from the OP_RETURN payload.'); }
   function isTokenProto(p) { return TOKEN_PROTO.test(String(p || '')); }
   function isProto(m) { return !!(m && m.protocol && m.protocol !== 'text'); }
+  function isOapTick(tick, protocol, ticksList) {
+    var t = String(tick == null ? '' : tick);
+    if (!t) return false;
+    if (protocol === 'oap' || /^ns:[0-9a-f]{8,16}$/i.test(t)) return true;
+    if (ticksList && ticksList.length) {
+      var anyOap = false, anyOther = false;
+      for (var i = 0; i < ticksList.length; i++) {
+        if (ticksList[i].tick === t) {
+          if (ticksList[i].protocol === 'oap') anyOap = true;
+          else anyOther = true;
+        }
+      }
+      if (anyOap && !anyOther) return true;
+    }
+    return false;
+  }
+  function fmtTick(tick, protocol, ticksList) {
+    var t = String(tick == null ? '' : tick);
+    if (!t) return '';
+    return isOapTick(t, protocol, ticksList) ? t : '$' + t;
+  }
+  function oapUnitCount(op, amount) {
+    if (amount == null || amount === '') return '';
+    var a = fmtAmt(amount);
+    if (op === 'full_checkpoint') return a + ' items';
+    if (op === 'incremental_checkpoint') return '+' + a + ' items';
+    if (op === 'payload_batch') return '+' + a + ' batch';
+    if (op === 'key_lifecycle') return 'keyset #' + a;
+    return a;
+  }
   function fmtAmt(a) { if (a == null || a === '') return ''; var n = Number(a); if (!isFinite(n)) return String(a); if (Math.abs(n) >= 1) return n.toLocaleString('en-US', { maximumFractionDigits: 8 }); return String(a); }
   function primaryOp(m) {
     if (!isProto(m)) return null;
@@ -126,12 +156,13 @@ var FV = (function () {
   function displayText(m) { var media = splitMedia(m.content); var env = parseCryptoEnvelope(m.content); var t = media.images.length || media.files.length ? (media.text || '[inline file]') : (m.content || ''); if (env && env.leadText) t = env.leadText; else if (env && env.type === 'bie1') t = '[Electrum BIE1 ECIES encrypted payload to ' + shortAddr(m.address) + ']'; else if (env && env.type === 'pgp-encrypted') t = '[OpenPGP encrypted transmission to Blockstream Security]'; return t; }
   function opLine(m) {
     var o = primaryOp(m); if (!o) return '';
+    var isOap = o.protocol === 'oap';
     var h = '<div class="opline">';
     if (o.op) h += '<span>' + esc(String(o.op).toLowerCase()) + '</span>';
-    if (o.amount) h += '<span class="amt">' + esc(fmtAmt(o.amount)) + '</span>';
-    if (o.tick) h += '<a class="tk" href="/tick/' + encodeURIComponent(o.tick) + '">$' + esc(o.tick) + '</a>';
+    if (o.amount != null && o.amount !== '') h += '<span class="amt">' + esc(isOap ? oapUnitCount(o.op, o.amount) : fmtAmt(o.amount)) + '</span>';
+    if (o.tick) h += '<a class="tk" href="/tick/' + encodeURIComponent(o.tick) + '">' + esc(fmtTick(o.tick, o.protocol)) + '</a>';
     var to = m.recipient || (m.monitored_address && m.monitored_address !== m.sender ? m.monitored_address : null);
-    if (to) h += '<span class="arrow">→</span><a href="/a/' + attr(to) + '">' + esc(shortAddr(to)) + '</a>';
+    if (to) h += '<span class="arrow">' + (isOap ? 'baton →' : '→') + '</span><a href="/a/' + attr(to) + '">' + esc(shortAddr(to)) + '</a>';
     h += '</div>';
     return h;
   }
@@ -193,7 +224,7 @@ var FV = (function () {
     if (s.filter) f.push({ label: shortCol(colById(s, s.filter)), href: '/feed' + (s.kind === 'all' ? '?kind=all' : '') });
     if (s.category) f.push({ label: s.category, href: '/feed' });
     if (s.protocol) f.push({ label: 'Protocol: ' + s.protocol, href: '/feed?kind=all' });
-    if (s.tick) f.push({ label: '$' + s.tick, href: '/feed?kind=all' });
+    if (s.tick) f.push({ label: fmtTick(s.tick, s.protocol, s.ticks), href: '/feed?kind=all' });
     if (s.block) f.push({ label: 'Block #' + fmt(s.block), href: '/feed?kind=all' });
     if (s.address) f.push({ label: shortAddr(s.address), href: '/feed' });
     if (s.q) f.push({ label: '“' + s.q + '”', href: s.pathname + (s.kind === 'all' ? '?kind=all' : '') });
@@ -205,14 +236,14 @@ var FV = (function () {
     if (s.filter) return colName(s, s.filter);
     if (s.category) return s.category;
     if (s.protocol) return protoLabel(s.protocol);
-    if (s.tick) return '$' + s.tick;
+    if (s.tick) return fmtTick(s.tick, s.protocol, s.ticks);
     if (s.block) return 'Block #' + fmt(s.block);
     return 'All transmissions';
   }
   function feedKicker(s) {
     var scope = s.kind === 'all' || s.protocol || s.tick || s.block ? 'EVERY PROTOCOL' : 'HUMAN MESSAGES';
     if (s.protocol) return (isTokenProto(s.protocol) ? 'TOKEN PROTOCOL' : 'OP_RETURN PROTOCOL') + ' · ' + s.protocol.toUpperCase();
-    if (s.tick) return 'TOKEN TICKER';
+    if (s.tick) return isOapTick(s.tick, s.protocol, s.ticks) ? 'CATALOG NAMESPACE' : 'TOKEN TICKER';
     if (s.block) return 'BLOCK CENSUS';
     if (s.address) return 'ADDRESS RECORD';
     return scope + ' · ' + (s.filter ? catCode(colIndex(s, s.filter) + 1) : 'ALL COLLECTIONS');
@@ -279,8 +310,9 @@ var FV = (function () {
     var p = null; (s.protocols || []).forEach(function (x) { if (x.protocol === s.protocol) p = x; });
     var ticks = (s.ticks || []).filter(function (t) { return t.protocol === s.protocol; });
     var feed = s.feed || [];
-    var h = '<div class="stats"><div class="stat"><span class="v">' + fmt(p ? p.count : 0) + '</span><span class="l">Transactions, all scanned blocks</span></div><div class="stat"><span class="v">' + fmt(ticks.length) + '</span><span class="l">Tickers seen</span></div><div class="stat"><span class="v">' + (feed.length ? fmt(feed.length) + (s.nextBefore ? '+' : '') : '0') + '</span><span class="l">Loaded below</span></div></div>';
-    if (ticks.length) { h += '<div class="sgroup"><span class="slabel">TICKERS ON ' + esc(s.protocol.toUpperCase()) + '</span><div class="chips">'; ticks.forEach(function (t) { h += '<a class="chip" href="/tick/' + encodeURIComponent(t.tick) + '">$' + esc(t.tick) + ' <span style="opacity:.55">' + fmt(t.count) + '</span></a>'; }); h += '</div></div>'; }
+    var isOap = s.protocol === 'oap';
+    var h = '<div class="stats"><div class="stat"><span class="v">' + fmt(p ? p.count : 0) + '</span><span class="l">Transactions, all scanned blocks</span></div><div class="stat"><span class="v">' + fmt(ticks.length) + '</span><span class="l">' + (isOap ? 'Namespaces seen' : 'Tickers seen') + '</span></div><div class="stat"><span class="v">' + (feed.length ? fmt(feed.length) + (s.nextBefore ? '+' : '') : '0') + '</span><span class="l">Loaded below</span></div></div>';
+    if (ticks.length) { h += '<div class="sgroup"><span class="slabel">' + (isOap ? 'NAMESPACES ON ' : 'TICKERS ON ') + esc(s.protocol.toUpperCase()) + '</span><div class="chips">'; ticks.forEach(function (t) { h += '<a class="chip" href="/tick/' + encodeURIComponent(t.tick) + '">' + esc(fmtTick(t.tick, t.protocol)) + ' <span style="opacity:.55">' + fmt(t.count) + '</span></a>'; }); h += '</div></div>'; }
     return h;
   }
   function protocolTailHTML(s) { var ex = null; (s.feed || []).forEach(function (m) { if (!ex && m.content) ex = m; }); if (!ex) return ''; return '<div class="sgroup"><span class="slabel">RAW EXAMPLE</span><div class="rawbox">' + esc(String(ex.content).slice(0, 600)) + '</div></div>'; }
@@ -288,8 +320,9 @@ var FV = (function () {
     var mine = (s.ticks || []).filter(function (t) { return t.tick === s.tick; });
     var protos = mine.map(function (t) { return t.protocol; }); var total = mine.reduce(function (n, t) { return n + t.count; }, 0);
     var first = null; (s.feed || []).forEach(function (m) { if (m.block_height != null && (first == null || m.block_height < first)) first = m.block_height; });
-    var h = '<p class="lede">Token ticker' + (protos.length ? ' · ' + esc(protos.map(protoLabel).join(', ')) : '') + (first != null ? ' · first seen block ' + fmt(first) + ' (of the loaded operations)' : '') + '</p>';
-    h += '<div class="stats"><div class="stat"><span class="v">' + fmt(total) + '</span><span class="l">Operations, all scanned blocks</span></div>';
+    var oapNs = isOapTick(s.tick, null, s.ticks);
+    var h = '<p class="lede">' + (oapNs ? 'Catalog namespace' : 'Token ticker') + (protos.length ? ' · ' + esc(protos.map(protoLabel).join(', ')) : '') + (first != null ? ' · first seen block ' + fmt(first) + ' (of the loaded ' + (oapNs ? 'anchors' : 'operations') + ')' : '') + '</p>';
+    h += '<div class="stats"><div class="stat"><span class="v">' + fmt(total) + '</span><span class="l">' + (oapNs ? 'Anchors, all scanned blocks' : 'Operations, all scanned blocks') + '</span></div>';
     mine.forEach(function (t) { h += '<a class="stat" href="/p/' + encodeURIComponent(t.protocol) + '"><span class="v">' + fmt(t.count) + '</span><span class="l">via ' + esc(protoLabel(t.protocol)) + '</span></a>'; });
     h += '</div>';
     return h;
@@ -387,6 +420,130 @@ var FV = (function () {
     return h;
   }
   function signedBadgeHTML(env, keyLabel) { return '<div class="crypto-sig-badge"><span class="sig-icon">🛡️</span><span>Signed by <strong>' + esc(env.signer || 'Blockstream Security') + '</strong></span><span>' + keyLabel + ' <code>' + esc(env.signerKey || '4AC8CC886844A2D6') + '</code></span><a href="https://blockstream.com/pgp.txt" target="_blank" rel="noopener">pgp.txt ↗</a></div>'; }
+  var OAP_MODES = { 1: 'full_checkpoint', 2: 'incremental_checkpoint', 3: 'payload_batch', 4: 'key_lifecycle' };
+  var OAP_MODE_TITLES = { 1: 'Full Checkpoint (0x01)', 2: 'Incremental Checkpoint (0x02)', 3: 'Payload Batch (0x03)', 4: 'Key Lifecycle (0x04)' };
+  var OAP_DOMAINS = { 0: 'Generic Catalog', 1: 'AI Models', 2: 'Digital Library', 3: 'Research', 4: 'Software', 5: 'Media' };
+  var OAP_HASHES = { 1: 'blake3', 2: 'sha256', 3: 'sha3-256' };
+  function parseOapHex(hex) {
+    var clean = String(hex || '').trim().toLowerCase();
+    if (clean.length < 112 || clean.length > 160 || clean.length % 2 !== 0 || !/^[0-9a-f]+$/.test(clean)) return null;
+    if (clean.slice(0, 6) !== '4f4150') return null;
+    var ver = parseInt(clean.slice(6, 8), 16);
+    if (ver !== 5 && ver !== 6) return null;
+    var flags = parseInt(clean.slice(46, 48), 16);
+    if ((flags & 240) !== 0) return null;
+    var modeCode = parseInt(clean.slice(8, 10), 16);
+    var mode = OAP_MODES[modeCode] || 'unknown';
+    var domainCode = parseInt(clean.slice(10, 12), 16);
+    var domainLabel = OAP_DOMAINS[domainCode] || (domainCode >= 128 ? 'Custom App (0x' + clean.slice(10, 12) + ')' : 'Generic Catalog');
+    var namespaceHex = clean.slice(12, 28);
+    var sequence = parseInt(clean.slice(28, 36), 16);
+    var itemCount = parseInt(clean.slice(36, 44), 16);
+    var hashCode = parseInt(clean.slice(44, 46), 16);
+    var hashAlg = OAP_HASHES[hashCode] || 'unknown';
+    if (ver === 6 && (hashAlg === 'unknown' || mode === 'unknown')) return null;
+    var commitmentHex = clean.slice(48, 112);
+    var bit1 = (flags & 2) !== 0;
+    var btihHex = null, slugHint = null;
+    if (ver === 6) {
+      if (modeCode === 1 || modeCode === 2) {
+        if (!bit1 || clean.length !== 160 || clean.slice(112, 120) !== '42544948') return null;
+        btihHex = clean.slice(120, 160);
+      } else if (modeCode === 3 || modeCode === 4) {
+        if (bit1 || clean.length !== 112) return null;
+      } else {
+        return null;
+      }
+    } else if (bit1 && clean.length > 112) {
+      var s = '';
+      for (var i = 112; i < clean.length; i += 2) {
+        var code = parseInt(clean.slice(i, i + 2), 16);
+        if (code < 32 || code > 126) { s = ''; break; }
+        s += String.fromCharCode(code);
+      }
+      if (/^[a-zA-Z0-9.\-_/]{1,24}$/.test(s)) slugHint = s;
+    }
+    return {
+      version: ver,
+      modeCode: modeCode,
+      mode: mode,
+      modeTitle: OAP_MODE_TITLES[modeCode] || ('Mode 0x' + clean.slice(8, 10)),
+      domainCode: domainCode,
+      domainLabel: domainLabel,
+      namespaceHex: namespaceHex,
+      sequence: sequence,
+      itemCount: itemCount,
+      hashAlg: hashAlg,
+      flags: flags,
+      pqSigned: (flags & 1) !== 0,
+      hasLocator: bit1,
+      shardedSuperRoot: (flags & 4) !== 0,
+      batonReset: (flags & 8) !== 0,
+      commitmentHex: commitmentHex,
+      btihHex: btihHex,
+      slugHint: slugHint
+    };
+  }
+  function oapInspectorHTML(m) {
+    if (!m || !m.ops || !m.ops.length) return '';
+    var oapOp = null;
+    for (var i = 0; i < m.ops.length; i++) {
+      if (m.ops[i].protocol === 'oap' && m.ops[i].payload_hex) { oapOp = m.ops[i]; break; }
+    }
+    if (!oapOp) return '';
+    var p = parseOapHex(oapOp.payload_hex);
+    if (!p) return '';
+    var flagBits = [];
+    if (p.pqSigned) flagBits.push('pq_signed (header claim)');
+    if (p.hasLocator) flagBits.push(p.version === 6 ? 'has_locator (BTIH)' : 'has_slug_hint');
+    if (p.shardedSuperRoot) flagBits.push('sharded_super_root');
+    if (p.batonReset) flagBits.push('baton_reset (header claim)');
+    var flagHex = '0x' + ('0' + p.flags.toString(16)).slice(-2);
+    var h = '<div class="crypto-envelope oap" id="oap-' + attr(m.txid) + '">';
+    h += '<div class="env-head"><span class="env-icon">📦</span><div class="env-info"><div class="env-title">Open Archive Protocol v0.' + p.version + ' Anchor</div>';
+    h += '<div class="env-sub">' + esc(p.domainLabel) + ' · ' + esc(p.modeTitle) + ' · Seq <code>#' + p.sequence + '</code> · <code>' + esc(oapUnitCount(p.mode, p.itemCount)) + '</code></div></div></div>';
+    h += '<div class="oap-grid">';
+    h += '<div class="oap-row"><span class="k">NAMESPACE</span><span class="v"><a href="/tick/' + encodeURIComponent('ns:' + p.namespaceHex) + '"><code>ns:' + esc(p.namespaceHex) + '</code></a> <span class="oap-note">(8-byte grouping tag; verify lineages by genesis txid)</span></span></div>';
+    h += '<div class="oap-row"><span class="k">COMMITMENT D_' + p.sequence + '</span><span class="v"><code>' + esc(p.hashAlg) + ':' + esc(p.commitmentHex) + '</code></span></div>';
+    if (p.btihHex) h += '<div class="oap-row"><span class="k">BTIH LOCATOR</span><span class="v"><code>' + esc(p.btihHex) + '</code> <span class="oap-note">(BitTorrent v1 infohash)</span></span></div>';
+    if (p.slugHint) h += '<div class="oap-row"><span class="k">SLUG HINT</span><span class="v"><code>' + esc(p.slugHint) + '</code></span></div>';
+    h += '<div class="oap-row"><span class="k">FLAGS</span><span class="v"><code>' + esc(flagHex) + '</code> · ' + esc(flagBits.length ? flagBits.join(', ') : 'none') + '</span></div>';
+    var b = m.oap_baton;
+    if (b) {
+      var stText = b.continuity_status === 'genesis_anchor'
+        ? '◆ Genesis Anchor (Seq #0)'
+        : b.continuity_status === 'baton_verified'
+          ? '✓ UTXO Baton Spend Verified (vin[0] → prev:vout[1])'
+          : b.continuity_status === 'baton_reset_claim'
+            ? '⚠ Baton Reset Claim (requires ≥6 confirmations & off-chain bundle verification)'
+            : b.continuity_status === 'parent_unindexed'
+              ? '◌ Spends vin[0] → ' + shortAddr(b.vin0_prev_txid || '') + ':1 (parent outside scanned block window)'
+              : '✕ Unverified / Missing Baton Spend';
+      var stCls = b.continuity_status === 'baton_verified' || b.continuity_status === 'genesis_anchor'
+        ? 'ok'
+        : b.continuity_status === 'unverified_spoof'
+          ? 'bad'
+          : 'warn';
+      var batonOut = b.baton_spendable
+        ? fmt(b.baton_vout1_sats) + ' sats' + (b.baton_address ? ' → <a href="/a/' + attr(b.baton_address) + '">' + esc(shortAddr(b.baton_address)) + '</a>' : '')
+        : 'none / unspendable';
+      h += '<div class="oap-row"><span class="k">UTXO BATON</span><span class="v"><span class="oap-st ' + stCls + '">' + esc(stText) + '</span> · vout[1]: ' + batonOut + '</span></div>';
+    }
+    h += '</div>';
+    h += '<div class="env-actions">';
+    h += '<button class="env-btn" data-action="copy" data-copy="' + attr(p.commitmentHex) + '">📋 Copy Digest</button>';
+    if (p.btihHex) h += '<button class="env-btn" data-action="copy" data-copy="' + attr(p.btihHex) + '">📋 Copy BTIH</button>';
+    h += '<button class="env-btn" data-action="copy" data-copy="' + attr(p.namespaceHex) + '">📋 Copy Namespace</button>';
+    if (b && b.prev_anchor) h += '<a class="env-btn" href="/m/' + attr(b.prev_anchor.txid) + '">← Seq #' + b.prev_anchor.sequence + '</a>';
+    if (b && b.next_anchors && b.next_anchors.length) {
+      b.next_anchors.forEach(function (n) {
+        h += '<a class="env-btn" href="/m/' + attr(n.txid) + '">Seq #' + n.sequence + (n.baton_verified ? ' ✓' : '') + ' →</a>';
+      });
+    }
+    if (p.sequence === 0 && (!b || b.layout_valid)) h += '<a class="env-btn" href="/api/oap/lineage/' + attr(m.txid) + '" target="_blank" rel="noopener">🔗 Lineage JSON ↗</a>';
+    h += '</div></div>';
+    return h;
+  }
   function detailHTML(s) {
     var m = s.detail;
     var proto = isProto(m); var hostile = HOSTILE[m.category]; var env = parseCryptoEnvelope(m.content); var media = splitMedia(m.content);
@@ -402,9 +559,10 @@ var FV = (function () {
     h += '<blockquote class="' + qcls + '">' + esc(qtext) + '</blockquote>';
     h += mediaHTML(media);
     if (env) h += envelopeHTML(m, env, 'armor-det-', m.address);
+    h += oapInspectorHTML(m);
     if (m.ops && m.ops.length) {
       h += '<div class="ops"><span class="slabel" style="padding:12px 0 4px">DECODED OP_RETURN OUTPUTS · ' + m.ops.length + '</span>';
-      m.ops.forEach(function (o) { h += '<div class="op"><span>vout ' + (o.vout < 0 ? '?' : o.vout) + '</span><a class="pl' + (isTokenProto(o.protocol) ? ' tok' : '') + '" href="/p/' + encodeURIComponent(o.protocol) + '">' + esc(protoLabel(o.protocol)) + '</a>' + (o.op ? '<span>' + esc(o.op) + '</span>' : '') + (o.amount ? '<code>' + esc(fmtAmt(o.amount)) + '</code>' : '') + (o.tick ? '<a href="/tick/' + encodeURIComponent(o.tick) + '" style="color:var(--tok);font-weight:600">$' + esc(o.tick) + '</a>' : '') + (o.payload_hex ? '<span class="hex">' + esc(o.payload_hex.length > 200 ? o.payload_hex.slice(0, 200) + '…' : o.payload_hex) + '</span>' : '') + '</div>'; });
+      m.ops.forEach(function (o) { h += '<div class="op"><span>vout ' + (o.vout < 0 ? '?' : o.vout) + '</span><a class="pl' + (isTokenProto(o.protocol) ? ' tok' : '') + '" href="/p/' + encodeURIComponent(o.protocol) + '">' + esc(protoLabel(o.protocol)) + '</a>' + (o.op ? '<span>' + esc(o.op) + '</span>' : '') + (o.amount ? '<code>' + esc(o.protocol === 'oap' ? oapUnitCount(o.op, o.amount) : fmtAmt(o.amount)) + '</code>' : '') + (o.tick ? '<a href="/tick/' + encodeURIComponent(o.tick) + '" style="color:var(--tok);font-weight:600">' + esc(fmtTick(o.tick, o.protocol)) + '</a>' : '') + (o.payload_hex ? '<span class="hex">' + esc(o.payload_hex.length > 200 ? o.payload_hex.slice(0, 200) + '…' : o.payload_hex) + '</span>' : '') + '</div>'; });
       h += '</div>';
     }
     h += '<div class="acts">' + voteGroup(s, m, true);
@@ -526,7 +684,7 @@ var FV = (function () {
     CONTACT: CONTACT, contactHTML: contactHTML,
     HOSTILE: HOSTILE, PROTO_LABEL: PROTO_LABEL, PROTO_BLURB: PROTO_BLURB,
     esc: esc, attr: attr, fmt: fmt, isEvmTx: isEvmTx, isEvmAddress: isEvmAddress, txLink: txLink, shortAddr: shortAddr, catCode: catCode, timeAgo: timeAgo, msgTime: msgTime, tsOf: tsOf, feeText: feeText, whenText: whenText,
-    shortCol: shortCol, colSlug: colSlug, catSlug: catSlug, catDot: catDot, protoLabel: protoLabel, protoBlurb: protoBlurb, isTokenProto: isTokenProto, isProto: isProto,
+    shortCol: shortCol, colSlug: colSlug, catSlug: catSlug, catDot: catDot, protoLabel: protoLabel, protoBlurb: protoBlurb, isTokenProto: isTokenProto, isProto: isProto, isOapTick: isOapTick, fmtTick: fmtTick, oapUnitCount: oapUnitCount, parseOapHex: parseOapHex, oapInspectorHTML: oapInspectorHTML,
     fmtAmt: fmtAmt, primaryOp: primaryOp, splitMedia: splitMedia, mediaHTML: mediaHTML, parseCryptoEnvelope: parseCryptoEnvelope, displayText: displayText, opLine: opLine, envBadges: envBadges,
     colById: colById, colName: colName, colBySlug: colBySlug, colIndex: colIndex, catName: catName, voteGroup: voteGroup,
     routeName: routeName, defaultSort: defaultSort, validCursor: validCursor, feedParams: feedParams, feedQuery: feedQuery, sortHref: sortHref, kindHref: kindHref, nextHref: nextHref, withKind: withKind,

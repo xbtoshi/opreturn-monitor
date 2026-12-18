@@ -134,6 +134,7 @@ The archive focuses on addresses that have evolved into public bulletin boards:
 
 Every block's OP_RETURN outputs are scanned, not only monitored addresses. Each output is decoded before any AI sees it:
 - \`text\`: human-readable messages (the only kind sent to the classifier)
+- \`oap\`: Open Archive Protocol (\`OAP\\x05\` / \`OAP\\x06\`) catalog checkpoints, recursive digests, BitTorrent v1 \`BTIH\` locators, and UTXO baton lineage commitments
 - JSON token ops such as \`ico-20\`, \`crc-20\`, \`brc-20\` (\`{"p":"...","op":"...","tick":"...","amt":"..."}\`) — e.g. $LEAF mints
 - \`omni\` (Omni Layer / Tether simple sends), \`thorchain\` (OUT:/REFUND: and swap memos), \`bridge-memo\` (to:USDT(TRON):... style), \`evm-hash\`, \`lifi\`
 - Merge-mining and sidechain tags: \`rootstock\`, \`stacks\`, \`core-dao\`, \`exsat\`, \`syscoin\`
@@ -162,7 +163,8 @@ ${CATEGORIES.map((c) => `- \`${c}\`: ${CATEGORY_DEFINITIONS[c]}`).join('\n')}
 - \`GET ${siteUrl}/api/block/:height\` — One scanned block's OP_RETURN census.
 - \`GET ${siteUrl}/api/chat?collection_id=&address=\` — Chronological conversation stream.
 - \`GET ${siteUrl}/api/categories\` — Category distribution and counts.
-- \`GET ${siteUrl}/api/message/:key\` — Message lookup by ID or txid.
+- \`GET ${siteUrl}/api/message/:key\` — Message lookup by ID or txid (includes \`oap_baton\` continuity on OAP anchors).
+- \`GET ${siteUrl}/api/oap/lineage/:genesis_txid\` — Trace an Open Archive Protocol UTXO baton lineage keyed strictly by \`(mainnet, genesis_txid)\`.
 - \`GET ${siteUrl}/api/price?ts=\` — Historical USD price at block timestamp.
 
 ## Guides (Learn)
@@ -619,6 +621,19 @@ export function generateOpenApiJson(siteUrl: string): Record<string, unknown> {
           },
         },
       },
+      '/api/oap/lineage/{genesis_txid}': {
+        get: {
+          summary: 'Trace an Open Archive Protocol UTXO baton lineage from its genesis transaction ID',
+          operationId: 'traceOapLineage',
+          parameters: [
+            { name: 'genesis_txid', in: 'path', required: true, schema: { type: 'string' }, description: '64-char hex transaction ID of the Seq #0 genesis baton anchor' },
+          ],
+          responses: {
+            '200': { description: 'Ordered verified baton steps, unverified reset claims, and rejected spoofs' },
+            '404': { description: 'OAP genesis anchor not found' },
+          },
+        },
+      },
       '/api/like': {
         post: {
           summary: 'Upvote a message with Proof-of-Work nonce',
@@ -983,6 +998,17 @@ export function generateMcpServerCardJson(siteUrl: string): Record<string, unkno
             key: { type: 'string', description: 'Transaction ID or message ID' },
           },
           required: ['key'],
+        },
+      },
+      {
+        name: 'trace_oap_lineage',
+        description: 'Trace an Open Archive Protocol (OAP) UTXO baton lineage strictly by (mainnet, genesis_txid), returning verified steps, full Commitment Digests, BTIH locators, reset claims, and rejected spoofs.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            genesis_txid: { type: 'string', description: '64-character hex Bitcoin transaction ID of the Seq #0 genesis anchor' },
+          },
+          required: ['genesis_txid'],
         },
       },
       {
@@ -1404,9 +1430,27 @@ export function renderMessageMarkdown(
   colName?: string
 ): string {
   const evm = FV.isEvmTx(msg.txid);
-  let md = evm ? `# Ethereum Input-Data Message\n\n` : `# Bitcoin OP_RETURN Artifact\n\n`;
+  const oapOp = (msg.ops || []).find((o) => o.protocol === 'oap' && o.payload_hex);
+  const oap = oapOp ? FV.parseOapHex(oapOp.payload_hex) : null;
+  let md = oap
+    ? `# Open Archive Protocol v0.${oap.version} Anchor\n\n`
+    : evm
+      ? `# Ethereum Input-Data Message\n\n`
+      : `# Bitcoin OP_RETURN Artifact\n\n`;
   md += `> \u201c${msg.content || (evm ? 'input data' : 'OP_RETURN')}\u201d\n\n`;
   if (colName) md += `- **Collection**: ${colName}\n`;
+  if (oap) {
+    md += `- **Protocol**: Open Archive Protocol v0.${oap.version} (${oap.domainLabel})\n`;
+    md += `- **Mode**: ${oap.modeTitle}\n`;
+    md += `- **Namespace Tag**: \`ns:${oap.namespaceHex}\`\n`;
+    md += `- **Sequence**: #${oap.sequence} (${FV.oapUnitCount(oap.mode, oap.itemCount)})\n`;
+    md += `- **Commitment Digest**: \`${oap.hashAlg}:${oap.commitmentHex}\`\n`;
+    if (oap.btihHex) md += `- **BTIH Locator**: \`${oap.btihHex}\`\n`;
+    if (oap.slugHint) md += `- **Slug Hint**: \`${oap.slugHint}\`\n`;
+    if (msg.oap_baton) {
+      md += `- **UTXO Baton Continuity**: \`${msg.oap_baton.continuity_status}\` (vout[1]: ${msg.oap_baton.baton_vout1_sats} sats)\n`;
+    }
+  }
   md += `- **Address**: \`${msg.address}\`\n`;
   md += `- **Transaction**: [${msg.txid}](${FV.txLink(msg)})\n`;
   if (evm) md += `- **Chain**: Ethereum (transaction input data)\n`;
@@ -1596,10 +1640,16 @@ export function messageHeadline(msg: Message, max = 64): string {
   const p = msg.protocol || 'text';
   if (p !== 'text') {
     const op = (msg.ops || []).find((o) => o.protocol === p) || (msg.ops || [])[0];
+    if (p === 'oap') {
+      const parsed = op?.payload_hex ? FV.parseOapHex(op.payload_hex) : null;
+      if (parsed) {
+        return `Open Archive Protocol v0.${parsed.version} Seq #${parsed.sequence} (${FV.fmtTick(op?.tick || 'ns:' + parsed.namespaceHex, 'oap')})`;
+      }
+    }
     const parts = [protocolLabel(p)];
     if (op?.op) parts.push(op.op);
-    if (op?.amount) parts.push(op.amount);
-    if (op?.tick) parts.push(`$${op.tick}`);
+    if (op?.amount) parts.push(p === 'oap' ? FV.oapUnitCount(op.op, op.amount) : op.amount);
+    if (op?.tick) parts.push(FV.fmtTick(op.tick, p));
     if (!op?.op && !op?.tick) parts.push('transaction');
     return parts.join(' ');
   }
@@ -1719,7 +1769,7 @@ export function renderProtocolsSsr(
   h += '</div>';
   if (ticks.length) {
     h += '<div class="kicker" style="margin-top:40px">\u25c6 MOST ACTIVE TICKERS</div><div class="chips" style="border-bottom:none">';
-    for (const t of ticks) h += `<a class="chip" href="/tick/${escHtml(encodeURIComponent(t.tick))}">$${escHtml(t.tick)} <span style="opacity:.55">${t.count.toLocaleString()}</span></a>`;
+    for (const t of ticks) h += `<a class="chip" href="/tick/${escHtml(encodeURIComponent(t.tick))}">${escHtml(FV.fmtTick(t.tick, t.protocol))} <span style="opacity:.55">${t.count.toLocaleString()}</span></a>`;
     h += '</div>';
   }
   h += '</section>';
@@ -1738,7 +1788,7 @@ export function renderProtocolsMarkdown(
   }
   if (ticks.length) {
     md += `\n## Most active tickers\n\n`;
-    for (const t of ticks) md += `- [$${t.tick}](${siteUrl}/tick/${encodeURIComponent(t.tick)}) via ${t.protocol}: ${t.count}\n`;
+    for (const t of ticks) md += `- [${FV.fmtTick(t.tick, t.protocol)}](${siteUrl}/tick/${encodeURIComponent(t.tick)}) via ${t.protocol}: ${t.count}\n`;
   }
   md += `\n- API: ${siteUrl}/api/protocols · ${siteUrl}/api/ticks · ${siteUrl}/api/chain\n`;
   return md;
@@ -1771,6 +1821,8 @@ export function protocolBlurb(protocol: string): string {
       return 'exSat data-availability tags.';
     case 'syscoin':
       return 'Syscoin merge-mining commitments.';
+    case 'oap':
+      return 'Open Archive Protocol (OAP) catalog checkpoints, recursive digests, BTIH locators, and UTXO baton anchors.';
     case 'satflow':
     case 'brc20-prog':
     case 'dio':
@@ -1788,8 +1840,8 @@ export function renderProtocolMarkdown(siteUrl: string, protocol: string, label:
   return `# Protocol: ${label} (${protocol})\n\n${count} transactions carrying ${label} OP_RETURN outputs across every scanned block.\n\n- Feed API: ${siteUrl}/api/messages?protocol=${encodeURIComponent(protocol)}\n- [All protocols](${siteUrl}/api/protocols)\n`;
 }
 
-export function renderTickMarkdown(siteUrl: string, tick: string, count: number): string {
-  return `# Ticker: ${tick}\n\n${count} on-chain operations across every scanned block.\n\n- Feed API: ${siteUrl}/api/messages?tick=${encodeURIComponent(tick)}\n`;
+export function renderTickMarkdown(siteUrl: string, tick: string, count: number, isOapNamespace = FV.isOapTick(tick)): string {
+  return `# ${isOapNamespace ? 'Catalog Namespace' : 'Ticker'}: ${tick}\n\n${count} on-chain ${isOapNamespace ? 'catalog anchors' : 'operations'} across every scanned block.\n\n- Feed API: ${siteUrl}/api/messages?tick=${encodeURIComponent(tick)}\n`;
 }
 
 export function renderBlockMarkdown(siteUrl: string, block: { height: number; hash: string; time: number; tx_count: number; opreturn_count: number; runes_count: number; binary_count: number; stored_count: number }): string {

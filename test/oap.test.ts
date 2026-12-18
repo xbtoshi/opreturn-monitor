@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_RESET_FINALITY_CONFIRMATIONS,
+  OAP_MIN_BATON_SATS,
   OapLineageTracker,
   decodeOapOpReturn,
+  isSpendableOapBatonOutput,
   oapRecoveryMagnetUri,
+  selectWinningBatonReset,
   verifyOapBatonLink,
+  type OapBatonResetCandidate,
   type OapBatonStatus,
   type OapTxChainContext,
 } from '../src/oap';
 import { parseRawBlock, txidOf } from '../src/blocks';
+import { messageCardSvg } from '../src/og';
+import { messageHeadline, protocolBlurb, renderMessageMarkdown } from '../src/seo';
 import {
   decodeScript,
   decodeTx,
@@ -447,5 +454,194 @@ describe('OAP v0.5 & v0.6 OP_RETURN decoder and (network, genesisTxid) baton ver
         tip0
       )
     ).toBe('unverified_spoof');
+  });
+
+  it('passes all 4 OAP v0.6-draft.3 baton_reset_tiebreak vectors (§4.2)', () => {
+    expect(DEFAULT_RESET_FINALITY_CONFIRMATIONS).toBe(6);
+    const cases: Array<{
+      name: string;
+      candidates: OapBatonResetCandidate[];
+      expectedWinner: string | null;
+    }> = [
+      {
+        name: 'cold_slh_dsa_recovery_overrides_earlier_hot_reset',
+        candidates: [
+          {
+            txid: 'aaaa000000000000000000000000000000000000000000000000000000000001',
+            blockHeight: 890100,
+            txIndex: 1,
+            confirmations: 12,
+            authorityValid: true,
+            commitmentValid: true,
+            coldRecovery: false,
+          },
+          {
+            txid: 'bbbb000000000000000000000000000000000000000000000000000000000002',
+            blockHeight: 890103,
+            txIndex: 4,
+            confirmations: 9,
+            authorityValid: true,
+            commitmentValid: true,
+            coldRecovery: true,
+          },
+        ],
+        expectedWinner: 'bbbb000000000000000000000000000000000000000000000000000000000002',
+      },
+      {
+        name: 'lowest_block_height_wins_within_same_auth_tier',
+        candidates: [
+          {
+            txid: 'cccc000000000000000000000000000000000000000000000000000000000001',
+            blockHeight: 890205,
+            txIndex: 1,
+            confirmations: 8,
+            authorityValid: true,
+            commitmentValid: true,
+            coldRecovery: false,
+          },
+          {
+            txid: 'dddd000000000000000000000000000000000000000000000000000000000002',
+            blockHeight: 890201,
+            txIndex: 9,
+            confirmations: 12,
+            authorityValid: true,
+            commitmentValid: true,
+            coldRecovery: false,
+          },
+        ],
+        expectedWinner: 'dddd000000000000000000000000000000000000000000000000000000000002',
+      },
+      {
+        name: 'lowest_tx_index_wins_in_same_block',
+        candidates: [
+          {
+            txid: 'eeee000000000000000000000000000000000000000000000000000000000007',
+            blockHeight: 890300,
+            txIndex: 7,
+            confirmations: 6,
+            authorityValid: true,
+            commitmentValid: true,
+            coldRecovery: true,
+          },
+          {
+            txid: 'eeee000000000000000000000000000000000000000000000000000000000002',
+            blockHeight: 890300,
+            txIndex: 2,
+            confirmations: 6,
+            authorityValid: true,
+            commitmentValid: true,
+            coldRecovery: true,
+          },
+        ],
+        expectedWinner: 'eeee000000000000000000000000000000000000000000000000000000000002',
+      },
+      {
+        name: 'unfinalized_or_unauthorized_candidates_rejected',
+        candidates: [
+          {
+            txid: 'ffff000000000000000000000000000000000000000000000000000000000001',
+            blockHeight: 890400,
+            txIndex: 1,
+            confirmations: 3,
+            authorityValid: true,
+            commitmentValid: true,
+            coldRecovery: true,
+          },
+          {
+            txid: 'ffff000000000000000000000000000000000000000000000000000000000002',
+            blockHeight: 890390,
+            txIndex: 1,
+            confirmations: 13,
+            authorityValid: false,
+            commitmentValid: true,
+            coldRecovery: true,
+          },
+        ],
+        expectedWinner: null,
+      },
+    ];
+
+    for (const tc of cases) {
+      expect(selectWinningBatonReset(tc.candidates, 6), tc.name).toBe(tc.expectedWinner);
+    }
+  });
+
+  it('validates spendable vout[1] batons, summaryText §5 claims, OG cards, and Markdown output', () => {
+    expect(OAP_MIN_BATON_SATS).toBe(546);
+    expect(isSpendableOapBatonOutput({ value: 546, scriptpubkey: '0014' + '22'.repeat(20) })).toBe(true);
+    expect(isSpendableOapBatonOutput({ value: 545, scriptpubkey: '0014' + '22'.repeat(20) })).toBe(false);
+    // Burned OP_RETURN at vout[1] is unspendable even if >= 546 sats
+    expect(isSpendableOapBatonOutput({ value: 1000, scriptpubkey: '6a04deadbeef' })).toBe(false);
+    expect(isSpendableOapBatonOutput({ value: 1000, script: new Uint8Array([0x6a, 0x01, 0x00]) })).toBe(false);
+
+    // Both v0.5 and v0.6 must expose PQ bit strictly as 'PQ-claim' (§5), full 16-hex ns tag, and distinct Batch label
+    const v05 = decodeOapOpReturn(hexToBytes(GOLDEN_V05_CASES[0].payloadHex))!;
+    expect(v05.summaryText).toContain('PQ-claim');
+    expect(v05.summaryText).not.toMatch(/· PQ ·/);
+
+    const v06Batch = decodeOapOpReturn(
+      hexToBytes(
+        '4f4150060301c1930f20a2b661dd00000001000000010205b3dd2ce2b3dabb90dd0954af0d69e8dbbf940f91e0a3118b56c98c7be5f44865'
+      )
+    )!;
+    expect(v06Batch.summaryText).toContain('ns:c1930f20a2b661dd');
+    expect(v06Batch.summaryText).toContain('(Batch: +1 batch items)');
+    expect(v06Batch.summaryText).toContain('PQ-claim');
+    expect(v06Batch.summaryText).toContain('Sharded');
+
+    const fullHex = GOLDEN_V06_ENVELOPES[0].hex;
+    const oapMsg = {
+      id: 99,
+      txid: '12'.repeat(32),
+      address: 'bc1qbatonutxo',
+      content: decodeOapOpReturn(hexToBytes(fullHex))!.summaryText,
+      category: null,
+      likes: 0,
+      is_mempool: 0,
+      created_at: '2026-12-18 00:00:00',
+      block_time: 1_766_000_000,
+      block_height: 890_100,
+      raw_hex: null,
+      fee_sats: 420,
+      fee_rate: 2.1,
+      collection_id: null,
+      protocol: 'oap',
+      recipient: 'bc1qbatonutxo',
+      ops: [
+        {
+          vout: 0,
+          protocol: 'oap',
+          op: 'full_checkpoint',
+          tick: 'ns:c1930f20a2b661dd',
+          amount: '0',
+          payload_hex: fullHex,
+        },
+      ],
+      oap_baton: {
+        op_return_vout: 0,
+        layout_valid: true,
+        vin0_prev_txid: null,
+        vin0_prev_vout: null,
+        baton_vout1_sats: 546,
+        baton_address: 'bc1qbatonutxo',
+        baton_spendable: true,
+        continuity_status: 'genesis_anchor' as const,
+        prev_anchor: null,
+        next_anchors: [],
+      },
+    };
+
+    const svg = messageCardSvg(oapMsg, '');
+    expect(svg).toContain('OPEN ARCHIVE PROTOCOL');
+    expect(svg).toContain('BITCOIN OP_RETURN ANCHOR');
+    expect(svg).not.toContain('UNCLASSIFIED');
+    expect(svg).not.toContain('UNTRACKED ADDRESS');
+
+    expect(protocolBlurb('oap')).toContain('Open Archive Protocol');
+    expect(messageHeadline(oapMsg)).toBe('Open Archive Protocol v0.6 Seq #0 (ns:c1930f20a2b661dd)');
+    const md = renderMessageMarkdown('https://opreturn.xyz', oapMsg);
+    expect(md).toContain('# Open Archive Protocol v0.6 Anchor');
+    expect(md).toContain('`897d18835046903ee8cd7d2c9afafc46f453a710`');
+    expect(md).toContain('`genesis_anchor` (vout[1]: 546 sats)');
   });
 });

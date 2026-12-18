@@ -229,6 +229,7 @@ export async function ingestOne(
   const monitored = monitoredSet ?? new Set((await db.listAddresses(env.DB)).map((a) => a.address));
   const census: Census = { opreturn: 0, runes: 0, binary: 0, stored: 0 };
   const rows: db.NewMessage[] = [];
+  const oapAnchors: db.OapAnchorRecord[] = [];
   const txids: string[] = [];
 
   for (const tx of block.txs) {
@@ -251,6 +252,7 @@ export async function ingestOne(
       if (monitoredAddress == null && monitored.has(addr)) monitoredAddress = addr;
     }
     const txid = txidOf(raw, tx);
+    const hasOap = decoded.protocol === 'oap' || decoded.ops.some((o) => o.protocol === 'oap');
     txids.push(txid);
     rows.push({
       txid,
@@ -266,9 +268,26 @@ export async function ingestOne(
       protocol: decoded.protocol,
       recipient,
       monitored_address: monitoredAddress,
-      content_hash: db.contentHash(decoded.content, decoded.ops[0]?.payload_hex),
+      content_hash: db.messageContentHash(hasOap ? 'oap' : decoded.protocol, txid, decoded.content, decoded.ops[0]?.payload_hex),
       ops: decoded.ops,
     });
+
+    if (hasOap) {
+      const out1 = tx.outputs[1];
+      const oapRec = db.buildOapAnchorRecord({
+        txid,
+        ops: decoded.ops,
+        vout1: out1 ? { value: out1.value, script: out1.script } : null,
+        vin0PrevTxid: tx.vin0PrevTxid,
+        vin0PrevVout: tx.vin0PrevVout,
+        blockHeight: height,
+        blockHash: hash,
+        txIndex: tx.index,
+        isMempool: false,
+        ts: header.timestamp,
+      });
+      if (oapRec) oapAnchors.push(oapRec);
+    }
   }
   census.stored = rows.length;
 
@@ -278,6 +297,7 @@ export async function ingestOne(
   for (const row of rows) stmts.push(...db.insertMessageStatements(env.DB, row));
   stmts.push(...db.confirmTxidsStatements(env.DB, txids, header.timestamp, height));
   for (let i = 0; i < stmts.length; i += BATCH_SIZE) await env.DB.batch(stmts.slice(i, i + BATCH_SIZE));
+  await db.upsertOapAnchors(env.DB, oapAnchors);
 
   // Settle dedupe (only groups that actually have company) BEFORE the cursor
   // moves: if this step dies, the block is simply re-scanned next run.

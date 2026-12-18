@@ -13,6 +13,7 @@ import {
   mempoolHosts,
   resolveMempoolBase,
   senderFromTx,
+  vin0OutpointFromTx,
 } from './mempool';
 import { decodeTx, isStorableProtocol, reparseContent } from './protocols';
 import { ensureSeeded } from './seed';
@@ -143,6 +144,8 @@ export async function runCron(env: Env): Promise<RunSummary> {
         }
 
         const blockTime = blockTimeFromTx(tx);
+        const blockHeight = blockHeightFromTx(tx);
+        const hasOap = decoded.protocol === 'oap' || decoded.ops.some((o) => o.protocol === 'oap');
         const isNew = await db.insertMessage(env.DB, {
           txid: tx.txid,
           address: addr.address,
@@ -152,14 +155,42 @@ export async function runCron(env: Env): Promise<RunSummary> {
           fee_sats: feeSats,
           fee_rate: feeRate,
           block_time: blockTime,
-          block_height: blockHeightFromTx(tx),
+          block_height: blockHeight,
           sender,
           protocol: decoded.protocol,
           recipient: decoded.recipient,
           monitored_address: addr.address,
-          content_hash: db.contentHash(decoded.content, decoded.ops[0]?.payload_hex),
+          content_hash: db.messageContentHash(
+            hasOap ? 'oap' : decoded.protocol,
+            tx.txid,
+            decoded.content,
+            decoded.ops[0]?.payload_hex
+          ),
           ops: decoded.ops,
         });
+        if (hasOap) {
+          const { prevTxid, prevVout } = vin0OutpointFromTx(tx);
+          const out1 = tx.vout?.[1];
+          const oapRec = db.buildOapAnchorRecord({
+            txid: tx.txid,
+            ops: decoded.ops,
+            vout1: out1
+              ? {
+                  value: out1.value ?? null,
+                  scriptpubkey: out1.scriptpubkey ?? null,
+                  address: out1.scriptpubkey_address ?? null,
+                }
+              : null,
+            vin0PrevTxid: prevTxid,
+            vin0PrevVout: prevVout,
+            blockHeight,
+            blockHash: null,
+            txIndex: null,
+            isMempool,
+            ts: blockTime ?? db.nowSeconds(),
+          });
+          if (oapRec) await db.upsertOapAnchors(env.DB, [oapRec]);
+        }
         if (isNew) inserted++;
         else skipped++;
       }
@@ -233,7 +264,7 @@ export async function reparseLegacy(d1: D1Database, limit: number): Promise<numb
   for (const row of rows) {
     const content = row.content ?? '';
     const { ops, protocol } = content.trim() ? reparseContent(content) : { ops: [], protocol: 'binary' };
-    const hash = db.contentHash(content, null);
+    const hash = db.messageContentHash(protocol, row.txid, content, null);
     writes.push({ row, protocol, hash, ops });
     groups.push({ address: row.address, content_hash: hash });
   }
@@ -282,14 +313,39 @@ export async function backfillDetails(d1: D1Database, hosts: string[], limit: nu
       if (tx) {
         const decoded = decodeTx((tx.vout ?? []).map((o) => ({ ...o, scriptpubkey: o.scriptpubkey ?? '' })));
         const { feeSats, feeRate } = feeFromTx(tx);
+        const blockTime = blockTimeFromTx(tx);
+        const blockHeight = blockHeightFromTx(tx);
         await db.applyDetail(d1, row.txid, {
           sender: senderFromTx(tx),
           recipient: decoded.recipient,
           fee_sats: feeSats,
           fee_rate: feeRate,
-          block_time: blockTimeFromTx(tx),
-          block_height: blockHeightFromTx(tx),
+          block_time: blockTime,
+          block_height: blockHeight,
         });
+        if (decoded.protocol === 'oap' || decoded.ops.some((o) => o.protocol === 'oap')) {
+          const { prevTxid, prevVout } = vin0OutpointFromTx(tx);
+          const out1 = tx.vout?.[1];
+          const oapRec = db.buildOapAnchorRecord({
+            txid: row.txid,
+            ops: decoded.ops,
+            vout1: out1
+              ? {
+                  value: out1.value ?? null,
+                  scriptpubkey: out1.scriptpubkey ?? null,
+                  address: out1.scriptpubkey_address ?? null,
+                }
+              : null,
+            vin0PrevTxid: prevTxid,
+            vin0PrevVout: prevVout,
+            blockHeight,
+            blockHash: null,
+            txIndex: null,
+            isMempool: Boolean(tx.status && tx.status.confirmed === false),
+            ts: blockTime ?? db.nowSeconds(),
+          });
+          if (oapRec) await db.upsertOapAnchors(d1, [oapRec]);
+        }
         filled++;
       } else {
         await db.bumpDetailTries(d1, row.txid);
@@ -368,7 +424,7 @@ export async function reparseTextRows(
     // Text rows that still read as text are untouched; never-parsed rows
     // always get written so they stop counting as text by default.
     if (protocol === 'text' && row.protocol === 'text') continue;
-    const hash = db.contentHash(content, null);
+    const hash = db.messageContentHash(protocol, row.txid, content, null);
     writes.push({ row, protocol, hash, ops, replace: row.protocol != null });
     groups.push({ address: row.address, content_hash: hash });
     changed++;

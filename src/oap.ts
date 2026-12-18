@@ -21,12 +21,19 @@
  *                  infohash on modes 0x01 & 0x02 (total 80 B); forbidden on 0x03 & 0x04 (56 B).
  */
 
+/** Minimum vout[1] satoshi value establishing a spendable baton output (oap.bitcoin-opreturn@0.6 §3.1). */
+export const OAP_MIN_BATON_SATS = 546;
+
+/** Mandatory confirmation finality threshold before a baton_reset claim is eligible (§4.2). */
+export const DEFAULT_RESET_FINALITY_CONFIRMATIONS = 6;
+
 export interface OapTxChainContext {
   txid: string;
   blockHeight?: number;
   blockHash?: string;
+  txIndex?: number;
   opReturnVout: number; // Expected: 0
-  hasSpendableBatonVout1: boolean; // True if tx has a spendable vout[1] (>= 546 sats)
+  hasSpendableBatonVout1: boolean; // True if tx has a spendable non-OP_RETURN vout[1] (>= 546 sats)
   vin0PrevTxid: string | null; // tx.vin[0].txid (must equal previous baton txid)
   vin0PrevVout: number | null; // tx.vin[0].vout (must equal 1)
 }
@@ -48,6 +55,8 @@ export interface OapDecodedAnchor {
   namespaceHex: string; // 16-char lowercase hex grouping tag
   sequence: number; // Monotonic baton sequence # (0, 1, 2...)
   itemCount: number;
+  hashCode: number;
+  flags: number;
   hashAlgorithm: 'blake3' | 'sha256' | 'sha3-256' | 'unknown';
   pqSigned: boolean; // Header flag claim only; never implies verified PQ bundle on chain alone
   shardedSuperRoot: boolean;
@@ -103,6 +112,27 @@ function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
+/**
+ * True when a transaction's vout[1] output is a genuinely spendable UTXO baton
+ * (>= 546 sats and not an unspendable OP_RETURN script).
+ */
+export function isSpendableOapBatonOutput(
+  out: { value?: number | null; script?: Uint8Array | string | null; scriptpubkey?: Uint8Array | string | null } | null | undefined
+): boolean {
+  if (!out || typeof out.value !== 'number' || !Number.isFinite(out.value) || out.value < OAP_MIN_BATON_SATS) {
+    return false;
+  }
+  const rawScript = out.script ?? out.scriptpubkey;
+  if (rawScript instanceof Uint8Array) {
+    return rawScript.length > 0 && rawScript[0] !== 0x6a;
+  }
+  if (typeof rawScript === 'string') {
+    const trimmed = rawScript.trim();
+    return trimmed.length >= 2 && !/^6a/i.test(trimmed);
+  }
+  return true;
+}
+
 export function decodeOapOpReturn(payload: Uint8Array): OapDecodedAnchor | null {
   if (payload.length < 56 || payload.length > 80) {
     return null;
@@ -137,7 +167,8 @@ export function decodeOapOpReturn(payload: Uint8Array): OapDecodedAnchor | null 
   const namespaceHex = bytesToHex(payload.subarray(6, 14));
   const sequence = view.getUint32(14, false);
   const itemCount = view.getUint32(18, false);
-  const mappedHash = HASH_MAP[payload[22]];
+  const hashCode = payload[22];
+  const mappedHash = HASH_MAP[hashCode];
   if (version === 6 && (!mappedHash || mode === 'unknown')) {
     return null;
   }
@@ -183,14 +214,16 @@ export function decodeOapOpReturn(payload: Uint8Array): OapDecodedAnchor | null 
     }
   }
 
-  const catalogName = slugHint ? slugHint : `ns:${namespaceHex.slice(0, 8)}`;
+  const catalogName = slugHint ? slugHint : `ns:${namespaceHex}`;
   const formattedCount = itemCount.toLocaleString('en-US');
   const countLabel =
     mode === 'full_checkpoint'
       ? `${formattedCount} total items`
       : mode === 'key_lifecycle'
         ? `keyset #${formattedCount}`
-        : `+${formattedCount} delta items`;
+        : mode === 'payload_batch'
+          ? `+${formattedCount} batch items`
+          : `+${formattedCount} delta items`;
   const modeBadge =
     mode === 'full_checkpoint'
       ? 'Full'
@@ -201,12 +234,14 @@ export function decodeOapOpReturn(payload: Uint8Array): OapDecodedAnchor | null 
           : mode === 'key_lifecycle'
             ? 'KeyRotate'
             : mode;
-  // Per oap.bitcoin-opreturn@0.6 §5, chain-only observers expose PQ/reset flags as claims, not verified bundles.
-  const pqBadge = pqSigned ? (version === 6 ? ' · PQ-claim' : ' · PQ') : '';
+  // Per oap.bitcoin-opreturn@0.6 §5, chain-only observers MUST NOT report a verified PQ signature
+  // based solely on header flags (on either v0.5 or v0.6): expose PQ/reset bits strictly as claims.
+  const pqBadge = pqSigned ? ' · PQ-claim' : '';
+  const shardedBadge = shardedSuperRoot ? ' · Sharded' : '';
   const resetBadge = batonReset ? ' · ResetClaim' : '';
   const locatorBadge = btihLocator ? ` · btih:${btihLocator.slice(0, 12)}…` : '';
 
-  const summaryText = `OAP v0.${version} [${DOMAIN_LABELS[domain]}] ${catalogName} · Seq #${sequence} (${modeBadge}: ${countLabel})${pqBadge}${resetBadge}${locatorBadge} · ${hashAlgorithm}:${commitmentDigestHex.slice(0, 12)}…`;
+  const summaryText = `OAP v0.${version} [${DOMAIN_LABELS[domain]}] ${catalogName} · Seq #${sequence} (${modeBadge}: ${countLabel})${pqBadge}${shardedBadge}${resetBadge}${locatorBadge} · ${hashAlgorithm}:${commitmentDigestHex.slice(0, 12)}…`;
 
   return {
     protocol: 'oap',
@@ -218,6 +253,8 @@ export function decodeOapOpReturn(payload: Uint8Array): OapDecodedAnchor | null 
     namespaceHex,
     sequence,
     itemCount,
+    hashCode,
+    flags,
     hashAlgorithm,
     pqSigned,
     shardedSuperRoot,
@@ -273,7 +310,8 @@ export function verifyOapBatonLink(
     previousVerifiedTip !== null &&
     prevHadBaton &&
     incoming.sequence === previousVerifiedTip.sequence + 1 &&
-    txCtx.vin0PrevTxid === previousVerifiedTip.txid &&
+    txCtx.vin0PrevTxid != null &&
+    txCtx.vin0PrevTxid.toLowerCase() === previousVerifiedTip.txid.toLowerCase() &&
     txCtx.vin0PrevVout === 1
   ) {
     return 'baton_verified';
@@ -286,9 +324,50 @@ export function verifyOapBatonLink(
   return 'unverified_spoof';
 }
 
+/**
+ * Competing Flags Bit 3 (baton_reset) candidate evaluated under
+ * oap.bitcoin-opreturn@0.6 §4.2 deterministic tie-breaking.
+ */
+export interface OapBatonResetCandidate {
+  txid: string;
+  blockHeight: number;
+  txIndex: number;
+  confirmations: number;
+  authorityValid: boolean;
+  commitmentValid: boolean;
+  coldRecovery: boolean;
+}
+
+/**
+ * Resolves competing Flags Bit 3 (baton_reset) claims at the same (lineage, sequence)
+ * deterministically per oap.bitcoin-opreturn@0.6 §4.2:
+ *  1. Require authorityValid, commitmentValid, and confirmations >= minConfirmations.
+ *  2. Prefer a reset signed under an authority keyset rotated via the pre-committed
+ *     cold slh-dsa-sha2-128s recovery key over any superseded hot keyset reset.
+ *  3. At equal authority precedence, choose the lowest confirmed blockHeight,
+ *     then lowest txIndex within the block (falling back to lexicographic txid).
+ */
+export function selectWinningBatonReset(
+  candidates: readonly OapBatonResetCandidate[],
+  minConfirmations: number = DEFAULT_RESET_FINALITY_CONFIRMATIONS
+): string | null {
+  const eligible = candidates.filter(
+    (c) => c.authorityValid && c.commitmentValid && c.confirmations >= minConfirmations
+  );
+  if (eligible.length === 0) return null;
+  eligible.sort((a, b) => {
+    if (a.coldRecovery !== b.coldRecovery) return a.coldRecovery ? -1 : 1;
+    if (a.blockHeight !== b.blockHeight) return a.blockHeight - b.blockHeight;
+    if (a.txIndex !== b.txIndex) return a.txIndex - b.txIndex;
+    return a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : 0;
+  });
+  return eligible[0].txid;
+}
+
 export interface OapLineageEvent {
   blockHeight: number;
   blockHash: string;
+  txIndex: number;
   txid: string;
   status: OapBatonStatus;
   anchor: OapDecodedAnchor;
@@ -305,7 +384,7 @@ export class OapLineageTracker {
   readonly key: string;
   private steps: OapLineageEvent[] = [];
   private candidateResets: OapLineageEvent[] = [];
-  private rejectedSpoofs: string[] = [];
+  private rejectedSpoofEntries: Array<{ txid: string; blockHeight: number }> = [];
 
   constructor(
     readonly network: string,
@@ -334,7 +413,7 @@ export class OapLineageTracker {
   }
 
   spoofs(): readonly string[] {
-    return this.rejectedSpoofs;
+    return this.rejectedSpoofEntries.map((s) => s.txid);
   }
 
   ingest(
@@ -344,20 +423,29 @@ export class OapLineageTracker {
   ): OapBatonStatus {
     const height = txCtx.blockHeight ?? 0;
     const blockHash = txCtx.blockHash ?? '';
+    const txIndex = txCtx.txIndex ?? 0;
     const currentTip = this.tip();
+    const isTargetGenesis = txCtx.txid.toLowerCase() === this.genesisTxid.toLowerCase();
+
+    // Another catalog's valid vout[0] seq=0 genesis that happens to share an 8-byte
+    // namespace tag is an independent candidate genesis (§5), whether mined before or after ours.
+    if (!isTargetGenesis && anchor.sequence === 0 && txCtx.opReturnVout === 0) {
+      return 'candidate_genesis';
+    }
 
     if (currentTip === null) {
-      if (txCtx.txid.toLowerCase() !== this.genesisTxid.toLowerCase()) {
-        return anchor.sequence === 0 ? 'candidate_genesis' : 'unverified_spoof';
+      if (!isTargetGenesis) {
+        return 'unverified_spoof';
       }
       if (txCtx.opReturnVout !== 0 || anchor.sequence !== 0) {
-        this.rejectedSpoofs.push(txCtx.txid);
+        this.rejectedSpoofEntries.push({ txid: txCtx.txid, blockHeight: height });
         return 'unverified_spoof';
       }
       const status: OapBatonStatus = this.trusted ? 'genesis_baton' : 'candidate_genesis';
       this.steps.push({
         blockHeight: height,
         blockHash,
+        txIndex,
         txid: txCtx.txid,
         status,
         anchor,
@@ -368,13 +456,14 @@ export class OapLineageTracker {
     }
 
     if (anchor.namespaceHex !== this.steps[0].anchor.namespaceHex) {
-      return anchor.sequence === 0 ? 'candidate_genesis' : 'unverified_spoof';
+      return 'unverified_spoof';
     }
 
     const status = verifyOapBatonLink(anchor, txCtx, currentTip);
     const ev: OapLineageEvent = {
       blockHeight: height,
       blockHash,
+      txIndex,
       txid: txCtx.txid,
       status,
       anchor,
@@ -398,7 +487,7 @@ export class OapLineageTracker {
       return status;
     }
 
-    this.rejectedSpoofs.push(txCtx.txid);
+    this.rejectedSpoofEntries.push({ txid: txCtx.txid, blockHeight: height });
     return 'unverified_spoof';
   }
 
@@ -406,5 +495,6 @@ export class OapLineageTracker {
   rollbackToHeight(keepHeight: number): void {
     this.steps = this.steps.filter((s) => s.blockHeight <= keepHeight);
     this.candidateResets = this.candidateResets.filter((s) => s.blockHeight <= keepHeight);
+    this.rejectedSpoofEntries = this.rejectedSpoofEntries.filter((s) => s.blockHeight <= keepHeight);
   }
 }
